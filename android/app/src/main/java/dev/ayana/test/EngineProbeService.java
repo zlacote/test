@@ -14,7 +14,9 @@ import java.nio.charset.StandardCharsets;
 /**
  * Runs in its own Android process (":engine") and records what an empty
  * engine process costs in memory, so the cost of one engine per session can
- * be measured instead of guessed.
+ * be measured instead of guessed. It also starts a native child process and
+ * records its pid, so the test can check whether a process of another
+ * Android process of the app can be traced (the keeper's role).
  */
 public class EngineProbeService extends Service {
     @Override
@@ -32,10 +34,16 @@ public class EngineProbeService extends Service {
                         }
                     }
                 }
+                File pidFile = new File(getFilesDir(), "engine-child.pid");
+                //noinspection ResultOfMethodCallIgnored
+                pidFile.delete();
+                new ProcessBuilder("/system/bin/sh", "-c",
+                        "echo $$ > '" + pidFile.getAbsolutePath() + "'; exec /system/bin/sleep 120").start();
                 File out = new File(getFilesDir(), "engine-mem.txt");
                 try (FileOutputStream o = new FileOutputStream(out)) {
                     o.write(sb.toString().getBytes(StandardCharsets.UTF_8));
                 }
+                Thread.sleep(120000);
             } catch (InterruptedException | IOException e) {
                 // the activity reports the missing file
             }

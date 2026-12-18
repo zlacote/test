@@ -18,6 +18,9 @@
  *      freezing a grandchild's threads with ptrace (and what their sleeping
  *      calls return), cost of a permanent tracer, pidfd_getfd, ptrace
  *      scope.
+ *   J. learned patching and the keeper: replacing a page of file-backed
+ *      code by a patched anonymous copy; ptrace of a process that belongs
+ *      to another Android process of the app (not a descendant).
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -968,6 +971,68 @@ static int i_getfd(void) {
   return r;
 }
 
+/* ---------------- J. learned patching, keeper ---------------- */
+static int j_patch_page(void) {
+#if defined(__aarch64__)
+  static const uint32_t ret1[] = {0x52800020, 0xd65f03c0}; /* mov w0,#1; ret */
+  const uint32_t mov42 = 0x52800540;                        /* mov w0,#42 */
+  const size_t n = sizeof ret1;
+#else
+  static const unsigned char ret1[] = {0xb8, 1, 0, 0, 0, 0xc3}; /* mov eax,1; ret */
+  const size_t n = sizeof ret1;
+#endif
+  char path[1300];
+  snprintf(path, sizeof path, "%s/j-code", dir);
+  int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+  if (fd < 0) return errno;
+  char page[4096];
+  memset(page, 0, sizeof page);
+  memcpy(page, ret1, n);
+  if (write(fd, page, sizeof page) != (ssize_t)sizeof page) return errno;
+  void *code = mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+  if (code == MAP_FAILED) return errno;
+  int before = ((int (*)(void))code)();
+  /* Replace the page, at the same address, by a patched anonymous copy. */
+  char copy[4096];
+  memcpy(copy, code, sizeof copy);
+#if defined(__aarch64__)
+  memcpy(copy, &mov42, 4);
+#else
+  copy[1] = 42;
+#endif
+  void *anon = mmap(code, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  if (anon != code) return errno;
+  memcpy(anon, copy, sizeof copy);
+  __builtin___clear_cache((char *)anon, (char *)anon + 4096);
+  if (mprotect(anon, 4096, PROT_READ | PROT_EXEC)) return errno;
+  int after = ((int (*)(void))anon)();
+  printf("    file-backed code returned %d; after replacing its page by a patched anonymous copy: %d\n", before, after);
+  return before == 1 && after == 42 ? 0 : WRONG;
+}
+static int j_keeper(void) {
+  const char *pf = getenv("AYANA_ENGINE_CHILD_PIDFILE");
+  if (!pf) { printf("    no process of another Android process to test (host run)\n"); return 0; }
+  char b[32] = {0};
+  int f = open(pf, O_RDONLY);
+  if (f < 0) return errno;
+  if (read(f, b, sizeof b - 1) <= 0) return WRONG;
+  pid_t t = atoi(b);
+  char st[64], line[256];
+  snprintf(st, sizeof st, "/proc/%d/status", t);
+  FILE *sf = fopen(st, "r");
+  int ppid = -1;
+  while (sf && fgets(line, sizeof line, sf)) if (!strncmp(line, "PPid:", 5)) ppid = atoi(line + 5);
+  if (sf) fclose(sf);
+  printf("    target %d, its parent %d, this probe %d\n", t, ppid, getpid());
+  if (ptrace(PTRACE_SEIZE, t, 0, 0)) { int e = errno; printf("    seize: %s\n", strerror(e)); return e; }
+  ptrace(PTRACE_INTERRUPT, t, 0, 0);
+  int s2;
+  pid_t w = waitpid(t, &s2, __WALL);
+  printf("    interrupt: %s; detach: %s\n", (w == t && WIFSTOPPED(s2)) ? "stopped" : "no stop",
+         ptrace(PTRACE_DETACH, t, 0, 0) ? strerror(errno) : "ok");
+  return w == t ? 0 : WRONG;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -1037,5 +1102,9 @@ int main(int argc, char **argv) {
   guarded("freeze a grandchild with ptrace", i_freeze);
   guarded("cost of a permanent tracer", i_tracer_cost);
   guarded("pidfd_getfd", i_getfd);
+
+  printf("\n-- J. learned patching, keeper --\n");
+  guarded("patch a page of file-backed code", j_patch_page);
+  guarded("ptrace a non-descendant (keeper)", j_keeper);
   return 0;
 }

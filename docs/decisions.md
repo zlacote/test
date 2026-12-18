@@ -51,10 +51,13 @@ no external symbols and bounded stack frames, checked on every build.
 **B1. Interception inside the process with an own seccomp filter and a
 SIGSYS handler [4.2, 4.3].** It is the only interception available to an
 app without root, and a trap costs ~0.7 us only for listed syscalls.
-*Rejected:* proot / a ptrace supervisor - every traced signal costs ~24 us
-instead of ~1.3 us (measured), and every trap is a signal; user namespaces
+*Rejected:* proot / a ptrace supervisor of every process - every traced
+signal costs ~24 us instead of ~1.3 us (host; ~49 vs ~9 us on the device),
+and in a trap-based design every trap is a signal (ptrace is still used,
+selectively, see D1); user namespaces
 - disabled for apps (EINVAL); LD_PRELOAD wrappers - miss static binaries,
-Go and raw syscalls; rewriting program binaries - violates A1.
+Go and raw syscalls; rewriting program files on disk - violates A1 (code is
+patched only in memory, B3).
 
 **B2. Start programs by mapping them from a loader in the APK native
 library directory [4.1].** Files in app data cannot be executed
@@ -64,15 +67,54 @@ running through `/system/bin/linker64` - it is the bionic linker, not
 glibc's; copying binaries into the library directory - impossible at run
 time.
 
-**B3. One engine, two entry points: the translator (seccomp) and the
-accelerator (patched libc) [principle 9].** The author judged a
-translator-only base too slow; the accelerator removes traps for programs
-using the accelerated libc, while the translator stays the reference and
-covers everything else (static binaries, Go, which makes raw syscalls,
-other libcs). Both call the same engine, so there is one truth. The
-accelerator is built automatically and changes no distribution package; its
-version is never older than the image's libc. *Rejected:* translator only -
-slow; accelerator only, or patched packages - back to A1's problem.
+**B3. One engine, two entry points: the translator (seccomp) and patched
+syscall sites in memory (the accelerator) [principle 9, 4.8].** The author
+judged a translator-only base too slow. When the runtime maps a file's
+code it maps a copy in which each syscall instruction branches to a stub:
+engine stubs for the syscalls the engine handles, pass-through stubs for
+the rest. Every syscall in file-backed code then reaches the engine for
+tens of nanoseconds instead of a 0.7 us trap. The translator stays the
+reference and covers what cannot be patched (32-bit Thumb code, code
+generated at run time, files without section headers). Both call the same
+engine, so there is one truth. Proposed in an outside review; the author
+had asked why one part (a rebuilt libc) could update while the other (the
+image's libc) had not, though they must go together - patching in memory
+removes that question.
+Facts it rests on: survey of the Debian 13 image (`tools/svc-scan.py` in
+CI): of 655 aarch64 ELF files only 4 contain `svc #0` in code (libc 411
+sites, ld.so 52, static `ldconfig` 122, `sqv` 1); six `svc`-like data words
+sit in executable segments outside code sections (libstdc++, libapt-pkg,
+sqv). Since a code section can also hold constants (hand-written
+assembly), sites are never guessed from the file: a site is patched only
+after it has executed, which the trap proves with its exact address
+(learned patching). In a 64-bit process every syscall not from the gate
+traps, so every site is learned the first time it runs (once per
+container; libc has about 400), patched at once in the running process (an
+anonymous copy of the page at the same address, because a written
+file-backed page may not become executable, verified) and included in the
+read-only cache file that later processes map. arm64 permits changing a
+`svc` into a branch while other cores execute it. Branches, not calls, so
+no register changes.
+Pass-through stubs repeat a syscall interrupted by the engine's own freeze
+(detected by a freeze counter), which makes socket timeouts exact around
+snapshots for a few nanoseconds.
+*Rejected:* a rebuilt glibc calling the engine (the earlier accelerator) -
+needs a build per distribution and version, has a window after every libc
+update, leaves a libc on disk that differs from its package (`dpkg
+--verify`, against A1), does not help static binaries, brings LGPL
+obligations; combining both to keep D2 - speed comes from avoiding the
+trap, which patching achieves; a rebuilt glibc saves only nanoseconds more,
+removes no other class of errors (glibc reaches the kernel only through
+syscalls and the vDSO), and D2's benefit is covered more widely by D1;
+which libc an image has does not change the speed, and nothing would be
+per phone; patching only the sites the engine needs - pass-through stubs
+cost nanoseconds and close the socket-timeout seam; patching 32-bit Thumb
+code - its 2-byte branch cannot reach a stub; finding sites by scanning
+files (the first version of this decision, even restricted to code
+sections) - a constant in code that equals `svc #0` would be corrupted, so
+it is exact only by luck; patching the cache file in place while processes
+map it - other cores would need synchronization the runtime cannot impose
+on them.
 
 **B4. SIGSYS is never blocked; the handler uses `SA_NODEFER`;
 `rt_sigprocmask`/`rt_sigaction` are trapped [4.5].** glibc's fork blocks all
@@ -265,26 +307,46 @@ architectures.
 --------------------------------------------------------------------------
 ## D. Death and robustness
 
-**D1. The runtime gets control on every kind of death, and runs the
-cleanup the kernel would run for emulated objects [3.6].** The "SIGKILL
-gap" was found to be wider: every death by a default-action signal
-(Ctrl-C, crash, closed terminal) also skipped cleanup. Default-action
-signals get a runtime handler that cleans up and re-raises (verified:
-parent sees "killed by signal"). Kills from inside become a reserved signal
-on which the target cleans up and kills itself. `PR_SET_PDEATHSIG`,
-`RLIMIT_CPU` and cgroup OOM are emulated so they take the same path.
-*Rejected:* a ptrace supervisor catching exits - B1's cost; cleaning up from
-outside for every kill - reading another engine's processes may be denied;
-a keeper process alone - cannot read the dead process's memory.
+**D1. Death cleanup through selective tracing: a process is traced by its
+engine from the moment it acquires state shared with other processes, and
+the engine cleans up at its exit stop [3.6].** Only cross-process state
+survives a death: robust mutexes (meaningful only in shared memory), SysV
+semaphores with undo, SysV shm attachments, message queue notifications.
+A process acquires them only through calls the engine sees (shared
+writable mappings, `semop` with undo, `shmat`, `mq_notify`); the engine
+attaches then, and children of a traced process are traced from birth. Any
+death of a traced process, SIGKILL from outside included, stops at exit
+with memory readable (verified on the device), so the cleanup is exactly
+the kernel's. Processes without such state are never traced, need no
+cleanup, and pay nothing; for traced ones the cost is per signal (~40 us)
+and per process start (~0.17 ms), never per syscall (device). The tracer
+is a separate keeper process, the only real tracer (debuggers and
+snapshots go through it): if Android kills an engine, its traced processes
+die with it, and only a tracer outside that engine still receives their
+exit stops and can clean up for processes in other engines that shared
+state with them (separate engines per session are the default, E3). The
+attach is eager, at the first shared writable mapping: a robust mutex in a
+file outlives its holder, and Linux marks it at the holder's death even if
+nobody else has the file open yet. *Rejected:* tracing by each engine -
+an engine's death would take the tracer with it; attaching only when a
+second process maps the same object - misses the file case above.
+History: the first design ran cleanup in the process itself on every kind
+of death: default-action signals got a runtime handler that cleaned up and
+re-raised (verified), kills from inside became a reserved signal,
+`PR_SET_PDEATHSIG` and `RLIMIT_CPU` were emulated, and SIGKILL from outside
+remained a seam for robust mutexes outside the rebuilt libc. Selective
+tracing replaces all four mechanisms with one and closes the seam.
+*Rejected:* the four mechanisms above - more code, still a seam; tracing
+every process - ~11% on every process start for cleanup most processes
+never need; a keeper process watching deaths - cannot read the dead
+process's memory; guessing dead owners from `FUTEX_WAIT` values - a
+condition variable counter can equal a dead thread id, and marking it
+owner-died would corrupt it.
 
-**D2. Robust mutexes in accelerated programs are PI futexes; late lockers
-are completed by trapping `FUTEX_LOCK_PI` [3.6].** For PI futexes the
-kernel itself marks owner-died and hands the lock to waiters when the owner
-is killed (verified on device); `FUTEX_LOCK_PI` identifies the word as a PI
-mutex without doubt. *Rejected:* guessing dead owners from `FUTEX_WAIT`
-values - a condition variable counter can equal a dead thread id, and
-setting the owner-died bit there would corrupt it. Remaining case listed in
-execution-model 10.
+**D2. (Superseded by D1.)** Robust mutexes as PI futexes inside a rebuilt
+libc, so the kernel hands locks over when the owner is killed (verified on
+the device). No longer possible once the libc is not rebuilt (B3), and no
+longer needed: D1 covers every program.
 
 **D3. The shared state of a container is a file, mapped by every process,
 with crash-safe updates [4.5].** It must survive the death of any process
@@ -336,7 +398,7 @@ was first "shared", on a guess of 10-20 MB per engine; the measurement gave
 ~3 MB private (~4 MB proportional), so separate engines cost almost nothing
 and became the default. Engines are kept lean (no UI, no extra libraries).
 
-**E4. Snapshots: the engine freezes its processes with ptrace for the
+**E4. Snapshots: the keeper freezes the processes with ptrace for the
 duration of the snapshot and reads them from outside [9].** The earlier
 design stopped processes with a catchable runtime signal; a handler
 running in the program makes sleeping calls return EINTR, which breaks
@@ -416,16 +478,20 @@ reference device).
 8].** The author did not accept strace and gdb showing Ayana's internals.
 Every observation surface is listed and answered virtually.
 
-**F2. Debuggers get a filtered view through virtual ptrace [4.7].** Real
-ptrace runs underneath; the stop stream is rewritten (verified what a
-tracer sees of a trap on device). Costs only while debugging. *Rejected:*
-leaving the seam (an earlier claim that a fix needs "emulating debugging
-itself" was wrong); a permanent tracer - B1's cost.
+**F2. Debuggers get a filtered view through virtual ptrace [4.7].** The
+keeper, the only real tracer (D1), runs ptrace underneath and rewrites the
+stop stream (verified what a tracer sees of a trap on device). While a
+debugger is attached the process runs its original unpatched code (patched
+mappings are swapped for the file's pages at the same addresses), so the
+debugger sees exactly the program's own instructions. Costs only while
+debugging. *Rejected:* leaving the seam (an earlier claim that a fix needs
+"emulating debugging itself" was wrong); a flag checked on every patched
+call to fall back while debugged - a cost on every call for a rare case.
 
 **F3. Signal dispositions are virtual [4.4].** The runtime owns SIGSYS and
-installs handlers for default-death signals; programs (seccomp users,
-systemd) still need their own SIGSYS and must see `SIG_DFL` where they set
-it.
+wraps every program handler in a trampoline; programs (seccomp users,
+systemd) still need their own SIGSYS and must see exactly the dispositions
+they set.
 
 **F4. Timing is not virtualized [execution-model 10].** No correct
 emulation exists; it is the one way a program can tell.
@@ -494,12 +560,16 @@ the app no notice beforehand (store auto-updates included). *Rejected:*
 "snapshot just before the update" and "warn before updating" - impossible
 without notice (an earlier version of the design claimed both).
 
-**G12. Snapshot format is versioned; the runtime range is never saved as
-memory; the engine ABI only grows [5, 9].** A snapshot taken before an app
-update is restored by a newer runtime, and an accelerator inside the saved
-program may be older than the engine. *Rejected:* saving whole process
-memory including the runtime - the old runtime's file is gone after the
-update and its state layout may differ.
+**G12. Snapshot format is versioned; neither the runtime range nor patched
+code is saved as memory [5, 9].** A snapshot taken before an app update is
+restored by a newer runtime, which maps its own patched code at the same
+addresses (patches change instructions in place). A thread caught inside
+the runtime is saved at its syscall site: blocking engine operations as
+"about to perform", anything else is let run to the boundary first, so no
+half-done runtime operation is ever saved. The engine ABI is internal and
+carries no compatibility promise (the rebuilt-libc design needed one).
+*Rejected:* saving whole process memory including the runtime - the old
+runtime's file is gone after the update and its state layout may differ.
 
 **G13. Snapshot pause, size and space [9].** Hashing measured at ~6 ms per
 100 MB on the device, so the stop is short. Zero pages skipped, pages
@@ -519,88 +589,11 @@ type; `dataSync` has a daily time limit. Restores start at once only where
 Android allows starting a foreground service; otherwise when the user next
 opens Ayana.
 
-**G11. LGPL: the patched glibc source is published [7].**
+**G11. (Superseded.)** Publishing patched glibc sources was needed only
+for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
 
 --------------------------------------------------------------------------
 ## H. Open
 
 - Store-policy acceptance of `specialUse` for distribution through Google
   Play is unknown until submission; other stores have no such review.
-
---------------------------------------------------------------------------
-## I. Proposed, waiting for measurements and the author's decision
-
-These change foundation decisions, so they are recorded here and not in
-the model until the data and the author's answer are in.
-
-**P1. Accelerator by patching syscall instructions in memory, instead of a
-rebuilt libc.** On arm64 every instruction is 4 bytes and a syscall is one
-fixed instruction (`svc #0`). When the runtime maps executable code from a
-file (the program, ld.so, every library, static binaries, Go binaries), it
-replaces each `svc #0` with a branch to a small per-site stub that calls
-the engine on the runtime stack and branches back. Patched code is cached
-as a file per library version and shared by all processes. Gains: no build
-infrastructure, no delay after a distribution updates its libc, works
-offline and for every distribution and every static binary, no LGPL
-obligations; every syscall in file-backed code reaches the engine for ~tens
-of nanoseconds instead of a 0.7 us trap, which also closes E4's remaining
-seam. Open points:
-- survey of the Debian 13 image (CI, `tools/svc-scan.py`): of 655 aarch64
-  ELF files only 4 contain `svc #0` in code sections (libc 411 sites, ld.so
-  52, the static `ldconfig` 122, `sqv` 1), so patching is essentially libc
-  and ld.so. Six `svc`-like words exist in executable segments outside code
-  sections (read-only data sharing the segment, in libstdc++, libapt-pkg,
-  sqv): sites must be taken from code sections (section headers are present
-  in every file), never from whole segments, or data would be corrupted.
-  Sites without a visible syscall-number load just before them were checked
-  on a host's libc: real code, the number is set further back;
-- stubs must lie within branch range (128 MB) of their sites: placed next
-  to each library mapping, which the runtime maps itself;
-- the branch must not clobber registers (a plain branch, not a call);
-- the original bytes are what debuggers and `/proc/<pid>/mem` readers are
-  shown; a program reading its own code with ordinary loads would see the
-  patch (a remaining seam, rare: self-checking code);
-- only sites whose syscall the engine needs are patched; a site with a
-  fixed syscall number that the engine never needs (most `read`/`write`
-  wrappers) stays untouched and costs nothing; sites with a number known
-  only at run time (the generic `syscall()` function) get a stub;
-- consequence: the libc's own mutex code is no longer changed, so D2 (PI
-  futexes for robust mutexes) no longer holds; P2 covers that case for all
-  programs.
-- *Considered and rejected:* combining P1 with a rebuilt glibc to keep D2.
-  Speed comes from avoiding the 0.7 us trap, which both achieve; a rebuilt
-  glibc calling the engine directly saves at most a few nanoseconds over a
-  stub. glibc otherwise talks to the kernel only through syscalls (and the
-  vDSO, handled separately), so a rebuilt glibc removes no other class of
-  errors. Which libc an image has does not change the speed. D2's benefit
-  is covered more widely by P2 (every program, every libc, static binaries
-  too). The rebuild would bring back everything P1 removes: a build per
-  distribution and version, the window after each libc update, a libc on
-  disk that differs from the package (`dpkg --verify` reports it, against
-  A1), no help for static binaries, LGPL obligations. Nothing about it would
-  be per phone: phone differences are handled by the engine's tables.
-The author raised the inconsistency of the rebuilt-libc approach ("why can
-one part update while the other does not, if they must go together"); P1
-removes it.
-
-**P2. The engine traces the processes that need death cleanup, and only
-them.** Death cleanup matters only for state shared between processes:
-robust mutexes live in shared writable memory, and SysV semaphores with
-undo, shared memory attachments and message queue notifications are all
-emulated by Ayana. A process acquires such state only through calls the
-engine sees (with P1 cheaply): mapping writable memory shared with other
-processes, `semop` with undo, `shmat`, `mq_notify`. At that moment the
-engine attaches to it as a ptrace tracer (children inherit tracing). For a
-traced process every death, including SIGKILL from outside, gives the
-engine an exit stop with memory still readable (verified on the device), so
-its cleanup is exactly the kernel's. A process without such state needs no
-cleanup, so it is never traced and pays nothing. This replaces all four
-mechanisms of 3.6 (default-death handlers, reserved kill signal,
-parent-death emulation, remaining robust-mutex seam) and does not depend on
-D2.
-Measured on the device: under a tracer a caught signal costs ~49 us instead
-of ~9 us and a fork+exit+wait ~1.67 ms instead of ~1.50 ms; these costs
-apply only to traced processes and only per signal and per process start,
-never per ordinary syscall or computation. *Rejected:* tracing every
-process (first version of this proposal) - every process start would pay
-~11% for a cleanup most processes never need.

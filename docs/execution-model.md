@@ -33,10 +33,11 @@ the two consistent.
 ## 1. Principles
 
 1. **Native execution.** Programs run their own unmodified code on the CPU.
-   There is no external supervisor: interception happens inside the process
-   and costs one trap (~0.75 us) only where needed. A ptrace supervisor was
-   measured and rejected: every signal of a traced process costs ~24 us
-   instead of ~1.3 us (host), and every trap is a signal.
+   Interception happens inside the process: a syscall the engine needs
+   reaches it through a patched syscall site (tens of nanoseconds) or, in
+   code that cannot be patched, through one trap (~0.7 us). No supervisor
+   sits on the hot path; the engine traces only processes that need it
+   (3.6), paying per signal and per process start, never per syscall.
 2. **No refusal category.** Inside the container everything is made to work;
    the only question is the cost of the emulation. The real limits are
    outside the container: the phone itself, Android's process lifecycle, and
@@ -67,8 +68,10 @@ the two consistent.
    needed form, Ayana stores with kernel facilities (xattrs, symlink
    indirection, in-root resolution, PI futexes), not in side databases.
 9. **One engine, two entry points.** The seccomp translator is the reference
-   implementation. A patched libc (the accelerator) calls the same engine
-   directly and must give byte-identical results.
+   implementation and catches everything. Patched syscall sites (the
+   accelerator, 4.8) call the same engine without a trap and must give
+   byte-identical results. Files on disk are never modified; only their
+   mapped code in memory is.
 10. **Nothing important in the cache directory.** Android may clear it under
     storage pressure (observed on device).
 11. **Invisible to observers.** Everything a program can observe about
@@ -91,8 +94,9 @@ the two consistent.
   (C; engine may be      process: loader, interception, engine, continuity,
    Reca behind 5)        snapshot writer
         |
-  ACCELERATOR            patched libc (glibc; musl) calling the engine
-                         directly; selected per image by the profile
+  ACCELERATOR            part of the runtime: patches syscall
+                         instructions of mapped program code in memory
+                         to call the engine (4.8); no libc is rebuilt
         |
   BRIDGE                 Kotlin, part of the Android app: only what needs
                          Android APIs (DNS, network changes, storage,
@@ -113,15 +117,15 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
 |---|---|---|
 | Engine (5): all emulation logic, namespaces, tables, death cleanup, snapshot format | C now; Reca when its core is ready | the large, logic-heavy part; behind a fixed C ABI, so it can be rewritten without touching anything else |
 | Runtime shell: ELF loader, gate, SIGSYS entry and stack switch, filter installation | C and a few lines of assembly | runs before anything else exists, must be tiny and freestanding; stays C whatever the engine is written in |
-| Accelerator | patched libc (C) | it is the libc; it only calls the engine |
+| Accelerator (site patcher and stubs) | C and assembly, part of the runtime | works on any program's machine code in memory; no separate build |
 | Bridge | Kotlin | part of the existing Kotlin/Compose shell; needs Android APIs |
 | Helpers (image manager, network stack, display, audio, GPU forwarding) | native, any language without a heavy runtime | separate processes, not resident in programs |
 
 ### 2.2 Android processes (failure domains)
 - **UI process**: the shell interface. Holds no container process; Android
   may kill it freely.
-- **Engine processes**: each runs a foreground service and is the parent and
-  child subreaper of the container processes it starts. Engine processes
+- **Engine processes**: each runs a foreground service and is the parent
+  and child subreaper of the container processes it starts. Engine processes
   are kept lean (no UI, no libraries beyond the service), so their real
   cost is the private memory of an idle Android process: ~3 MB private,
   ~4 MB proportional (measured; the rest is shared with every app). The
@@ -133,8 +137,21 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
     cost per session.
   The default is *separate*: at ~4 MB per session the protection costs
   almost nothing.
+- **Keeper process**: one per app, lean like an engine, with a foreground
+  service. It is the only real ptrace tracer of container processes: death
+  cleanup (3.6), snapshot freezes (9), debuggers (4.7). It is a separate
+  failure domain on purpose: when Android kills an engine, the keeper still
+  receives the exit stops of that engine's traced processes and cleans up
+  for the processes in other engines that shared state with them. If the
+  keeper itself is killed, its tracees simply lose their tracer; a new
+  keeper attaches to them again. Tracing processes that are not its
+  descendants needs the kernel to allow ptrace between processes of the
+  same app (no Yama restriction is present on the reference device; device
+  probe J). Where a device refuses it, each engine traces its own
+  processes and the cross-engine case is listed in 10.
 - The UI process is frozen by Android when it is in the background (cached
-  app freezer); the engines are not, because they run foreground services.
+  app freezer); engines and the keeper are not, because they run foreground
+  services. All of Ayana's foreground services share one notification.
 - Container state is never owned by an engine process: it lives in a shared
   state file (4.5), so any engine can serve any container and a dead engine
   loses only its own processes.
@@ -148,6 +165,8 @@ files/
   containers/<name>/rootfs/.ayana/ hidden: hard link store
   containers/<name>/state          shared state file (mapped by every process)
   containers/<name>/snapshots/     last complete snapshot + one in progress
+  code/                            patched code cache, one read-only file per
+                                   library build (outside every rootfs)
   images/                          downloaded layers (deleted after extraction)
 ```
 Nothing lives in the cache directory. The native library directory path
@@ -254,10 +273,9 @@ time and are shared through the shared state file.
   siginfo; `SCM_CREDENTIALS` and `SO_PEERCRED`; kernel-written thread ids
   in memory (`CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`); `/proc/<pid>`
   path names and every number inside `/proc` files.
-- Futex words that carry an owner id (PI and robust mutexes) hold virtual
-  numbers in translated processes; the kernel cannot interpret them, so for
-  those processes the PI futex operations are carried out by the engine
-  (3.6).
+- Futex words that carry an owner id (PI mutexes) hold virtual numbers in
+  translated processes; the kernel cannot interpret them, so for those
+  processes the PI futex operations are carried out by the engine.
 - `si_pid` in signals delivered to translated processes is rewritten by the
   runtime's handler trampoline (4.4) before the program's handler runs.
 
@@ -305,47 +323,49 @@ time and are shared through the shared state file.
 When a process dies, Linux cleans up after it: robust mutexes are marked
 owner-died, `SEM_UNDO` adjustments are applied, message queue notifications
 and SysV attach counts are released, tracees are detached, the parent gets
-SIGCHLD. For everything Ayana emulates, Ayana must do the same. The design
-makes sure the runtime gets control on every kind of death:
-- **Normal exit** (exit, exit_group, thread exit): trapped; the runtime runs
-  the cleanup first.
-- **Death by a signal with a default action** (SIGTERM, SIGINT from Ctrl-C,
-  SIGHUP, SIGPIPE, SIGSEGV and other crashes, SIGABRT): for every such
-  signal the program leaves at `SIG_DFL`, the runtime installs its own
-  handler (the program still sees `SIG_DFL`). The handler runs the cleanup
-  on the runtime stack, restores the default action and re-raises the
-  signal, so the exit status and core semantics are exactly the kernel's
-  (verified).
-- **SIGKILL sent from inside the container** (kill, tgkill, pidfd_send_signal,
-  process group kills, `timeout -s KILL`): the sending syscall is trapped
-  (it carries a process number anyway). Instead of SIGKILL the target gets
-  a runtime-reserved signal that is never blocked; its runtime runs the
-  cleanup and then kills itself with a real SIGKILL, so the parent sees
-  exactly "killed by SIGKILL". A target that is stopped is cleaned from
-  outside first (process_vm_readv of its robust list, verified for own
-  children). A target that does not respond within a short bound gets the
-  real SIGKILL, as Linux would.
-- **Kernel-originated deaths that are really container policy**:
-  `RLIMIT_CPU` hard limit and cgroup OOM are emulated by Ayana, so they take
-  the path above. `PR_SET_PDEATHSIG` is implemented with a runtime-reserved
-  catchable signal (verified: delivered on parent death), after which the
-  runtime performs the requested signal through the default-death path.
-- **SIGKILL from outside the container** (Android killing processes, the
-  kernel OOM killer, adb): no code of the victim runs. Watchers learn of the
-  death through pidfd (verified). What is still made exact:
-  - robust mutexes in processes using the accelerator are PI futexes: for
-    waiters present at the moment of death the kernel itself marks
-    owner-died and hands the lock over (verified on device); a locker that
-    arrives later finds the dead owner through `FUTEX_LOCK_PI` failing,
-    which the engine traps (the operation identifies the word as a robust
-    PI mutex unambiguously) and completes as the kernel's robust list would;
-  - SysV and message queue state lives in Ayana's shared files, so a watcher
-    applies `SEM_UNDO` and releases the dead process's records;
-  - the process table entry is closed with the liveness generation.
-  What is not: a cross-process robust mutex inside a program that runs
-  without the accelerator (static binaries, other libcs without an
-  accelerator) cannot be recovered, because its robust list was in the dead
-  process's private memory. Listed in 10.
+SIGCHLD. For everything Ayana emulates, Ayana must do the same, on every
+kind of death, including SIGKILL from outside (Android, the kernel's OOM
+killer), when no code of the victim runs.
+
+- **Only cross-process state needs cleanup.** A process's private state
+  dies with it. What survives it and must be cleaned is state shared with
+  other processes: robust mutexes (they only matter in memory shared
+  between processes), SysV semaphores with undo, SysV shared memory
+  attachments, message queue notifications. Thread exits (not process
+  deaths) are ordinary exit syscalls that the runtime sees; it walks the
+  thread's robust list then.
+- **A process is traced from the moment it acquires such state.** It can
+  only acquire it through calls the engine sees: mapping memory that is or
+  can become writable and is shared with other processes (`MAP_SHARED` of
+  a file, memfd or shm opened for writing; shared anonymous memory before a
+  fork), `semop` with `SEM_UNDO`, `shmat`, `mq_notify`. Before completing
+  such a call, the runtime asks the keeper (2.2) to attach as a ptrace
+  tracer with exit, fork, vfork and clone events; children of a traced
+  process are traced from birth (they inherit its shared mappings). The
+  rule is eager on purpose: a robust mutex in a shared file outlives its
+  holder, and Linux marks it owner-died at the holder's death even if no
+  other process has the file open yet.
+- **Every death of a traced process stops at exit with its memory still
+  readable**, SIGKILL included (verified on the device), also when the
+  engine that started it was killed with it. The keeper walks
+  the robust lists of all its threads exactly as the kernel would (marks
+  owner-died, wakes waiters), applies `SEM_UNDO`, releases attachments and
+  notifications, closes the process table entry, and lets it go.
+- **Processes without such state are never traced** and need no cleanup;
+  their process table entries are closed when their engine (the subreaper)
+  reaps them, or by the keeper (through pidfd) if that engine died. Kills sent inside the container, `PR_SET_PDEATHSIG` and
+  `RLIMIT_CPU` therefore work natively; the cgroup OOM kill is a plain
+  SIGKILL sent by the engine.
+- **Cost**, only for traced processes: ~40 us per delivered signal and
+  ~0.17 ms per process start (measured on the device: ~49 vs ~9 us, ~1.67 vs
+  ~1.50 ms). Ordinary syscalls and computation are unaffected. Programs
+  that typically qualify: databases, programs using shared memory with
+  helpers (multiprocessing pools, graphical clients), JVMs (their
+  performance-data file is a shared mapping).
+- **One real tracer**: the keeper is the only real ptrace tracer.
+  Debuggers (4.7) and snapshot freezes (9) go through it, so the roles
+  never conflict, and a debugger can attach to any process of the container
+  regardless of who started it.
 
 --------------------------------------------------------------------------
 ## 4. The mechanism (how)
@@ -369,12 +389,17 @@ token never appears in them (4.5).
   need the engine. Traps carry a tag in `SECCOMP_RET_DATA`; the newest
   filter's data wins (verified), so the runtime's tags are reliable even for
   syscalls the platform also traps.
-- The filter also inspects arguments where that keeps hot syscalls fast:
-  `close`/`dup2`/`dup3`/`fcntl(F_DUPFD)` are trapped only for the runtime's
-  reserved descriptor numbers; `mmap`/`munmap`/`mremap`/`mprotect`/`madvise`
-  only when they touch the runtime's address range; `futex` only for the
-  operations the engine must see (PI operations, and in translated
-  processes the owner-carrying ones).
+- **64-bit processes**: the filter allows syscalls from the gate and traps
+  every other one. Each trap teaches the engine a syscall site, which is
+  then patched (4.8), so after the first runs almost nothing traps; the
+  engine sees every syscall and decides per syscall what it needs.
+- **32-bit processes** (no patching) use a selective filter that also
+  inspects arguments, so hot syscalls stay untrapped: `close`/`dup2`/
+  `dup3`/`fcntl(F_DUPFD)` are trapped only for the runtime's reserved
+  descriptor numbers; `mmap`/`munmap`/`mremap`/`mprotect`/`madvise` only
+  when they touch the runtime's address range or create shared writable
+  mappings (3.6); `futex` only for waits (9) and for PI operations in
+  translated processes.
 - The runtime's own syscalls go through one **gate** in the runtime's
   address range; the filter allows syscalls whose instruction pointer is
   the gate.
@@ -419,10 +444,10 @@ token never appears in them (4.5).
   restart class). Without this, glibc's thread cancellation (which checks
   that the interrupted address lies in its own syscall code) would miss
   cancellations, and handlers would see the runtime.
-- The program's view of every signal disposition is virtual: default-death
-  handlers (3.6), the reserved parent-death signal and the trampolines are
-  invisible to `rt_sigaction` queries, to `sigaltstack` queries and to
-  `/proc/<pid>/status` (SigCgt, SigBlk).
+- The program's view of every signal disposition is virtual: the runtime's
+  SIGSYS handler and the trampolines are invisible to `rt_sigaction`
+  queries, to `sigaltstack` queries and to `/proc/<pid>/status` (SigCgt,
+  SigBlk).
 
 ### 4.5 Continuity (the runtime stays in every process)
 - SIGSYS is never really blocked or replaced; the program's view is virtual.
@@ -511,8 +536,8 @@ Measured: in-root resolution is not slower than opening the long real path
 (4.5 us vs 4.7 us on device).
 
 ### 4.7 Debuggers (virtual ptrace)
-ptrace from inside the container is trapped; the engine of the tracer runs
-real ptrace underneath and filters what the debugger receives. Under real
+ptrace from inside the container is trapped and forwarded to the keeper,
+the only real tracer (2.2, 3.6); it filters what the debugger receives. Under real
 ptrace a trapped syscall shows as: the program's syscall entry and a fake
 exit, a SIGSYS stop, the runtime's own syscalls from the gate, and
 `rt_sigreturn` (verified on device). The virtual ptrace turns that into what
@@ -527,9 +552,76 @@ Linux would show:
   there;
 - `TracerPid`, `PTRACE_TRACEME` conflicts, `PTRACE_O_TRACESECCOMP` and the
   program filters' `RET_TRACE` are all virtual;
-- a traced process uses the translator path, not the accelerator, so the
-  debugger never sees the engine as ordinary function calls inside libc.
+- while a debugger is attached, the process runs its original, unpatched
+  code: the keeper stops it, replaces its patched code mappings with the
+  original file's pages at the same addresses (the patch changes only
+  4-byte instructions in place), and the translator handles its syscalls.
+  The debugger therefore reads, steps and sets breakpoints in exactly the
+  program's own code. On detach the patched mappings are restored.
 The cost exists only while a process is being debugged.
+
+### 4.8 Patched syscall sites (the accelerator)
+On arm64 every instruction is 4 bytes and a syscall is one fixed
+instruction (`svc #0`). A syscall site in file-backed code is replaced by a
+plain branch (not a call, so no register changes) to a small stub for that
+site, so the syscall reaches the engine without a trap.
+
+**Only sites proven to be code are patched (learned patching).** A word
+equal to `svc #0` inside a code section is not necessarily an instruction:
+hand-written assembly can keep constants in code (the Debian survey found
+six such words in executable segments, outside code sections). So sites
+are never guessed from the file. In a 64-bit process every syscall that
+does not come from the gate traps (4.2); the trap reports the exact address
+of an executed `svc`, which proves it is code. The engine then:
+- records the site for that library build (identified by content) in
+  Ayana's code cache;
+- patches it in the running process: the page is replaced, at the same
+  address, by an anonymous copy carrying the patch, made executable after
+  writing (a written file-backed page may not become executable, verified;
+  an anonymous one may). Replacing a page is atomic for other threads, and
+  arm64 allows a `svc` to be changed to a branch while other cores may
+  execute it.
+Processes started later map the library from a read-only cache file in
+which all learned sites are already patched, regenerated when new sites
+are learned; it is shared by all processes and costs no memory per process.
+Each site traps once per container (libc has about 400), then never again.
+Files on disk stay byte-identical to their packages.
+
+Stubs:
+- **Engine stubs** for syscalls the engine handles (paths, identities,
+  waits, memory mappings, process creation, signals): switch to the
+  runtime stack, call the engine, branch back to the instruction after the
+  site.
+- **Pass-through stubs** for syscalls the engine does not change (read,
+  write and the like): read the process's freeze counter, perform the
+  syscall through the gate, branch back. If it returned EINTR, no program
+  signal was delivered and the freeze counter changed, the interruption was
+  the engine's own freeze (9) and the syscall is repeated; any other EINTR
+  (a program signal, or job control stopping the process, which Linux also
+  reports) goes to the program. A few nanoseconds; this makes even socket
+  calls with timeouts exact around snapshots.
+- A site's class follows from its syscall number; a site whose number
+  differs between calls (the generic `syscall()` function) gets an engine
+  stub, which dispatches by number.
+
+Rules:
+- Stubs must be within branch range (128 MB) of their sites: the stub area
+  is reserved together with the library's own address reservation (the
+  engine handles every mapping call) and lies right after it. The engine
+  refuses mappings over a stub area, as it does for the runtime range.
+- A thread inside a stub is inside the runtime: signal frames (4.4),
+  snapshots (9) and debuggers (4.7) see it at its site.
+- Reads of code through ptrace or `/proc/<pid>/mem` show the original
+  bytes. A program that reads its own code with ordinary loads sees the
+  patch (10).
+- 32-bit ARM code is not patched: Thumb code mixes 2- and 4-byte
+  instructions and its 2-byte branch cannot reach a stub. 32-bit processes
+  use the translator with a selective filter (4.2).
+- Code with no file behind it (JIT output) and the vDSO's rare fallback
+  syscalls are not patched; they trap each time.
+Survey of the Debian 13 image: only 4 of 655 aarch64 ELF files contain
+syscall instructions in code (libc 411 sites, ld.so 52, static `ldconfig`
+122, `sqv` 1); everything else calls libc.
 
 --------------------------------------------------------------------------
 ## 5. Engine boundary
@@ -555,9 +647,10 @@ long ayana_engine_snapshot(struct ayana_proc *p, int writer_fd, int incremental)
 long ayana_engine_restore(struct ayana_proc *p, int reader_fd);
 ```
 
-The interface is versioned and only grows: a function, once published, is
-never changed or removed, because an accelerator inside a restored program
-(9) may be older than the running engine.
+The interface is internal to the runtime (patched sites reach the engine
+through stubs that the runtime generates itself), so it carries no
+compatibility promise. What must stay readable across app versions is the
+snapshot format (9).
 
 Constraints on the engine:
 - callable from a signal handler: async-signal-safe, reentrant, any thread;
@@ -579,7 +672,6 @@ What a distribution needs beyond the image, as data:
 - environment defaults (PATH, LANG, TERM, `DEBIAN_FRONTEND` for
   non-interactive runs); the Android environment is never passed through;
 - the default user: a normal user with sudo (see 7);
-- the accelerator matching the image's libc, with the version rule (7);
 - the apt hook for the storage check (6).
 
 --------------------------------------------------------------------------
@@ -626,7 +718,7 @@ What a distribution needs beyond the image, as data:
 - Supported devices: Android 12+ with kernel 5.10+ (needed: `openat2`,
   seccomp tags, `clone3` semantics). No fallback code for older kernels.
 - Images are downloaded on first start from an OCI registry; Debian stable
-  is the default. Any image works; images with an accelerated libc use it.
+  is the default. Any image works, whatever its libc (4.8).
 - An app update stops all container processes (Android behaviour). An app
   gets no notice before an update (store auto-updates included), so no
   snapshot can be taken at that moment: the periodic snapshot is what
@@ -642,9 +734,8 @@ What a distribution needs beyond the image, as data:
 - Default user in a container: a normal user (uid 1000) with sudo, as on a
   desktop Linux; root is one `sudo -i` away. sudo asks no password by
   default (the Android sandbox is the real boundary); a password can be set.
-- The accelerator's version must never be older than the image's libc; it is
-  rebuilt automatically when the image's libc package is upgraded.
-- glibc is LGPL: the patched glibc's source is published with the project.
+- No distribution package is rebuilt or modified; patched code exists only
+  in memory and in Ayana's cache (4.8).
 
 --------------------------------------------------------------------------
 ## 8. Observation surfaces
@@ -667,6 +758,7 @@ virtual (principle 11); nothing shows the runtime.
 | being frozen for a snapshot | nothing: no program code runs, and interrupted waits continue (9) |
 | ptrace (strace, gdb, ltrace) | virtual ptrace (4.7) |
 | process_vm_readv of another process | real memory; the runtime range reads as unmapped |
+| program code bytes (ptrace, `/proc/<pid>/mem`) | the original instructions; patched sites are shown unpatched (4.8) |
 | getauxval, vDSO | as the kernel would give; virtual vDSO only with a clock offset |
 | `uname`, hostname | UTS namespace |
 | Timing | not virtualized: a trapped syscall is measurably slower (10) |
@@ -678,12 +770,14 @@ Like a saved game: Ayana periodically writes the state of every running
 container process to disk and, after Android has killed the app, loads the
 last save.
 
-- **Freezing**: the engine stops every thread of its processes with
-  `PTRACE_SEIZE` + `PTRACE_INTERRUPT`, reads registers and memory from
-  outside (`process_vm_readv`, `pidfd_getfd` for descriptors) and detaches.
-  Engines of one container stop together, so the snapshot is consistent
-  across the whole container. A catchable signal is not used: a handler
-  running in the program makes `poll`, `select`, `epoll_wait`, `nanosleep`
+- **Freezing**: the keeper stops every thread of the container's processes
+  with `PTRACE_INTERRUPT` (after `PTRACE_SEIZE` for processes it does not
+  already trace, 3.6) and increments each process's freeze counter (4.8),
+  reads registers and memory from outside (`process_vm_readv`,
+  `pidfd_getfd` for descriptors) and resumes them (detaching from those it
+  attached only for the snapshot). One tracer stops all of them, so the
+  snapshot is consistent across the whole container and all its engines.
+  A catchable signal is not used: a handler running in the program makes `poll`, `select`, `epoll_wait`, `nanosleep`
   and others return EINTR, which the program would see.
 - **Exactness of a stop**: a ptrace stop runs no program code, and most
   sleeping syscalls continue transparently afterwards (`nanosleep`,
@@ -745,12 +839,20 @@ last save.
   if it does not fit, the snapshot is skipped and the user is warned
   (phones often have little free space: ~1.2 GB on the reference device).
 - **Format across app versions**: a snapshot must restore after an app
-  update, and the update replaces the runtime. So the runtime's own range is
-  never saved as memory; the runtime's state (virtual credentials, signal
-  dispositions, descriptor records, namespaces) is written in a versioned
-  format that newer runtimes read. The engine ABI used by the accelerator
-  (which is part of the program's memory) only ever grows, never changes,
-  so an old accelerator in a restored program works with a newer engine.
+  update, and the update replaces the runtime. So neither the runtime's
+  range nor patched code and stubs are saved as memory: the runtime's state
+  (virtual credentials, signal dispositions, descriptor records,
+  namespaces) is written in a versioned format that newer runtimes read,
+  and at restore the new runtime maps its own patched code at the same
+  addresses (the patch changes instructions only in place).
+- **Threads inside the runtime**: a frozen thread may be inside the runtime
+  (a stub or the engine). A thread in a blocking operation the engine
+  performs (a wait, a blocking open, connect, lock or wait for a child) is
+  saved as "about to perform this syscall at its site", with its deadline;
+  at restore it performs it again with the remaining time. Any other
+  runtime work is short and never waits, so the freeze lets such a thread
+  run to the boundary first. The snapshot never contains a half-done
+  runtime operation; shared tables are taken from their active copies.
 - **Restore**: an engine recreates the process tree in order (parents before
   children, sessions and process groups), maps memory, recreates
   descriptors and threads, and resumes. Real numbers are new; virtual ones
@@ -791,15 +893,19 @@ the container's control or has no emulation that would be correct.
   last snapshot.
 - A process restored from a snapshot whose writable files changed is
   restarted instead (9).
-- A cross-process robust mutex in a program without the accelerator, whose
-  owner is killed by SIGKILL from outside the container, is not recovered;
-  its waiters wait (3.6).
-- A fixed mapping requested inside the runtime's reserved range fails with
-  ENOMEM.
-- In code that is not accelerated, socket calls with a timeout set through
+- A fixed mapping requested inside the runtime's reserved range, or over a
+  stub area (4.8), fails with ENOMEM.
+- Only on a device that refuses ptrace between processes of the same app
+  (2.2): if Android kills one engine, processes in other engines that
+  shared a robust mutex or semaphore with its processes are not told.
+- In code that is not patched (32-bit programs, code generated at run time,
+  files without section headers), socket calls with a timeout set through
   `SO_RCVTIMEO`/`SO_SNDTIMEO` can return EINTR after a snapshot stop (Linux
   shows the same after a stop signal); the filter cannot tell such sockets
   apart without trapping every read and write.
+- A program that reads its own machine code with ordinary memory loads sees
+  the patched syscall sites (4.8); debuggers and `/proc/<pid>/mem` see the
+  original.
 - Timing: trapped syscalls are slower, which a program can measure.
 - Hardware Android does not give apps (`/dev/kvm`, raw USB without the
   Android permission flow, kernel modules with real effect) is absent;
@@ -812,7 +918,7 @@ the container's control or has no emulation that would be correct.
 |---|---|
 | `chroot` (killed by platform) | per-process root: the in-root base of the process changes |
 | `unshare`, `setns`, namespace clone flags (user namespaces EINVAL) | virtual namespace objects (3) |
-| robust futex list (`set_robust_list`, killed) | recorded per thread; cleanup on every death path (3.6) |
+| robust futex list (`set_robust_list`, killed) | recorded per thread; walked at thread exit and, for processes with shared state, at every death (3.6) |
 | `rseq` (killed) | ENOSYS: pure optimisation, libcs run without it |
 | uid/gid/capability changes (setuid family, setgroups: killed or EPERM) | virtual credentials (3.2) |
 | SysV IPC, POSIX message queues (killed) | files + shared futexes (3.4) |
@@ -834,8 +940,6 @@ the container's control or has no emulation that would be correct.
 | FUSE, loop and image mounts | runtime acts as the kernel side (3.1) |
 | netlink route/link, netfilter | synthesized and per-namespace rules (3.5) |
 | raw ICMP | ICMP datagram sockets (3.5) |
-| `PR_SET_PDEATHSIG` | reserved catchable signal (3.6) |
-| `RLIMIT_CPU` hard kill | emulated by the runtime (3.6) |
 
 --------------------------------------------------------------------------
 ## 12. Verified on device
@@ -924,12 +1028,15 @@ replaced later.
 3. Namespaces: mount (all backends' interfaces; rootfs, passthrough,
    generated, directory first), user with xattr metadata and capabilities,
    pid (identity mapping, process table), UTS, time, IPC.
-4. Death cleanup on all paths (3.6).
+4. Engine and keeper processes (their native parts also run as plain
+   programs on a Linux host, for tests): subreaper, selective tracing,
+   death cleanup (3.6).
 5. Conformance testing in CI against real Linux.
-6. Bridge and engine processes: foreground services, onboarding, DNS,
-   storage, memory pressure, image download and image manager.
-7. Hard link store, generated `/proc` and `/sys`, observation surfaces (8).
-8. Accelerator for glibc, then musl, on the same engine.
+6. Patched syscall sites (4.8).
+7. Bridge and Android engine processes: foreground services, onboarding,
+   DNS, storage, memory pressure, wake lock, image download and image
+   manager.
+8. Hard link store, generated `/proc` and `/sys`, observation surfaces (8).
 9. 32-bit (arm) build.
 10. Snapshots and restore (9).
 11. Virtual ptrace (4.7).

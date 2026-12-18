@@ -16,7 +16,8 @@ LP="$R/usr/lib/aarch64-linux-gnu"
 # exec through it is still an exec of the file in the lib dir.
 RUNL="$HOME/ayana-run"
 ln -sf "$RUN" "$RUNL"
-export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 FOUND LD LP R
+AYANA_ENGINE_CHILD_PIDFILE="$HOME/engine-child.pid"
+export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -36,7 +37,7 @@ BT="$BENV"' AYANA_TRACE=1 "$RUNL" --root "$R" /lib/ld-linux-aarch64.so.1 /usr/bi
 
 sec "0. foundation (engine design checks)"
 mkdir -p "$TMPDIR/found"
-run '"$FOUND" "$TMPDIR/found"' 130
+run '"$FOUND" "$TMPDIR/found"' 150
 run 'getprop ro.product.cpu.abilist32; "$TRUE32"; echo "32-bit program rc=$?"'
 run 'n=0; i=0; while [ $i -lt 20 ]; do "$HIGH" >/dev/null && n=$((n+1)); i=$((i+1)); done; "$HIGH"; echo "fixed-address runs ok: $n of 20"'
 run '"$LAYOUT32"'
