@@ -7,6 +7,9 @@
  *   E. cost of one seccomp trap and of in-root resolution.
  *   F. kernel services a full Linux userland needs: pty, unix sockets,
  *      shared futex, inotify, subreaper, ptrace, O_TMPFILE, limits, space.
+ *   G. death and observation: PI futex owner death, pidfd, ptrace exit
+ *      event on SIGKILL, what a tracer sees of a trapped syscall,
+ *      oom_score_adj.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -36,6 +39,8 @@
 #include <sys/un.h>
 #include <linux/futex.h>
 #include <termios.h>
+#include <elf.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
@@ -478,6 +483,126 @@ static int f_limits(void) {
   return 0;
 }
 
+/* ---------------- G. death and observation ---------------- */
+static int g_pi_death(void) {
+  volatile uint32_t *w = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  if (w == MAP_FAILED) return errno;
+  *w = 0;
+  pid_t a = fork();
+  if (a == 0) {
+    if (syscall(__NR_futex, w, FUTEX_LOCK_PI, 0, 0, 0, 0)) _exit(9);
+    pause();
+  }
+  usleep(100000);
+  if (*w == 0) return WRONG;
+  int pfd[2];
+  if (pipe(pfd)) return errno;
+  pid_t b = fork();
+  if (b == 0) {
+    long r = syscall(__NR_futex, w, FUTEX_LOCK_PI, 0, 0, 0, 0);
+    uint32_t v = *w;
+    char out[2] = {(char)(r == 0), (char)((v & FUTEX_OWNER_DIED) != 0)};
+    if (write(pfd[1], out, 2) != 2) _exit(1);
+    _exit(0);
+  }
+  usleep(100000);
+  kill(a, SIGKILL);
+  waitpid(a, 0, 0);
+  char in[2] = {0, 0};
+  struct pollfd pf = {pfd[0], POLLIN, 0};
+  if (poll(&pf, 1, 3000) <= 0) { kill(b, SIGKILL); printf("    waiter still blocked after owner SIGKILL\n"); return WRONG; }
+  if (read(pfd[0], in, 2) != 2) return WRONG;
+  waitpid(b, 0, 0);
+  printf("    owner SIGKILLed: waiter acquired=%d, owner-died bit=%d\n", in[0], in[1]);
+  return (in[0] && in[1]) ? 0 : WRONG;
+}
+static int g_pidfd(void) {
+  pid_t c = fork();
+  if (c == 0) pause();
+  int pfd = (int)syscall(434 /* pidfd_open */, c, 0);
+  if (pfd < 0) { kill(c, SIGKILL); return errno; }
+  kill(c, SIGKILL);
+  struct pollfd pf = {pfd, POLLIN, 0};
+  int r = poll(&pf, 1, 3000);
+  waitpid(c, 0, 0);
+  return r == 1 ? 0 : WRONG;
+}
+static int g_ptrace_exit(void) {
+  pid_t d = fork();
+  if (d == 0) { ptrace(PTRACE_TRACEME, 0, 0, 0); raise(SIGSTOP); pause(); _exit(0); }
+  int st;
+  waitpid(d, &st, 0);
+  if (ptrace(PTRACE_SETOPTIONS, d, 0, PTRACE_O_TRACEEXIT)) return errno;
+  ptrace(PTRACE_CONT, d, 0, 0);
+  usleep(50000);
+  kill(d, SIGKILL);
+  waitpid(d, &st, 0);
+  int stopped = WIFSTOPPED(st) && (st >> 16) == PTRACE_EVENT_EXIT;
+  printf("    after SIGKILL: %s\n", stopped ? "exit-event stop, memory still readable" : "gone without a stop");
+  if (stopped) { ptrace(PTRACE_CONT, d, 0, 0); waitpid(d, &st, 0); }
+  return 0;
+}
+static long tracee_nr(pid_t p) {
+#if defined(__aarch64__)
+  struct { unsigned long long regs[31], sp, pc, pstate; } r;
+  struct iovec io = {&r, sizeof r};
+  if (ptrace(PTRACE_GETREGSET, p, NT_PRSTATUS, &io)) return -1;
+  return (long)r.regs[8];
+#else
+  struct { unsigned long r[27]; } r; /* user_regs_struct: orig_rax is index 15 */
+  struct iovec io = {&r, sizeof r};
+  if (ptrace(PTRACE_GETREGSET, p, NT_PRSTATUS, &io)) return -1;
+  return (long)r.r[15];
+#endif
+}
+static int g_tracer_view(void) {
+  pid_t c = fork();
+  if (c == 0) {
+    ptrace(PTRACE_TRACEME, 0, 0, 0);
+    raise(SIGSTOP);
+    if (install_sys(0) || trap_filter(__NR_getppid, 5)) _exit(1);
+    raise(SIGUSR1); /* marker: from here on the tracer records */
+    raw3(__NR_getppid, 0, 0, 0);
+    raw3(__NR_exit_group, 0, 0, 0);
+  }
+  int st;
+  waitpid(c, &st, 0);
+  ptrace(PTRACE_SETOPTIONS, c, 0, PTRACE_O_TRACESYSGOOD);
+  int rec = 0, n = 0, sig = 0;
+  printf("    tracer sees:");
+  for (int i = 0; i < 400 && n < 10; i++) {
+    if (ptrace(PTRACE_SYSCALL, c, 0, sig)) break;
+    sig = 0;
+    if (waitpid(c, &st, 0) < 0 || WIFEXITED(st) || WIFSIGNALED(st)) break;
+    if (!WIFSTOPPED(st)) continue;
+    int s2 = WSTOPSIG(st);
+    if (s2 == (SIGTRAP | 0x80)) {
+      if (rec) { printf(" sys:%ld", tracee_nr(c)); n++; }
+    } else {
+      if (s2 == SIGUSR1) rec = 1;
+      else if (rec) { printf(" signal:%d", s2); n++; }
+      sig = (s2 == SIGUSR1) ? 0 : s2;
+    }
+  }
+  printf("   (getppid=%d, SIGSYS=%d)\n", __NR_getppid, SIGSYS);
+  kill(c, SIGKILL);
+  waitpid(c, 0, 0);
+  return 0;
+}
+static int g_oom_adj(void) {
+  char b[16] = {0};
+  int f = open("/proc/self/oom_score_adj", O_RDWR);
+  if (f < 0) return errno;
+  if (read(f, b, sizeof b - 1) < 0) return errno;
+  int cur = atoi(b), want = cur + 100 > 1000 ? 1000 : cur + 100;
+  char w[16];
+  int n = snprintf(w, sizeof w, "%d", want);
+  lseek(f, 0, SEEK_SET);
+  int r = write(f, w, n) == n ? 0 : errno;
+  printf("    oom_score_adj %d, raising to %d: %s\n", cur, want, r ? strerror(r) : "allowed");
+  return r;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -522,5 +647,12 @@ int main(int argc, char **argv) {
   guarded("O_TMPFILE", f_tmpfile);
   guarded("xattr sizes and cost", f_xattr_sizes);
   guarded("limits and free space", f_limits);
+
+  printf("\n-- G. death and observation --\n");
+  guarded("PI futex: owner SIGKILLed", g_pi_death);
+  guarded("pidfd notices death", g_pidfd);
+  guarded("ptrace exit event on SIGKILL", g_ptrace_exit);
+  guarded("what a tracer sees of a trap", g_tracer_view);
+  guarded("raise own oom_score_adj", g_oom_adj);
   return 0;
 }
