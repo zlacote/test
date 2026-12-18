@@ -14,6 +14,10 @@
  *      userfaultfd, mprotect), memory pressure source, parent-death signal,
  *      default-death re-raise, vDSO, address space top, GPU device nodes,
  *      page hashing speed.
+ *   I. second review: xattrs on FIFOs and sockets, atomic name exchange,
+ *      freezing a grandchild's threads with ptrace (and what their sleeping
+ *      calls return), cost of a permanent tracer, pidfd_getfd, ptrace
+ *      scope.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -50,6 +54,9 @@
 #include <linux/seccomp.h>
 #include <linux/userfaultfd.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
+#include <pthread.h>
+#include <dirent.h>
 
 #define WRONG 250
 #define NR_OPENAT2 437
@@ -769,6 +776,198 @@ static int h_gpu(void) {
   return 0;
 }
 
+/* ---------------- I. second review ---------------- */
+static int i_xattr_special(void) {
+  char f[1300], so[1300];
+  snprintf(f, sizeof f, "%s/i-fifo", dir);
+  snprintf(so, sizeof so, "%s/i-sock", dir);
+  unlink(f);
+  unlink(so);
+  if (mkfifo(f, 0600)) return errno;
+  int rf = setxattr(f, "user.ayana.t", "1", 1, 0) ? errno : 0;
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "%s", so);
+  int rs = bind(s, (struct sockaddr *)&a, sizeof a) ? -errno : (setxattr(so, "user.ayana.t", "1", 1, 0) ? errno : 0);
+  printf("    user.* on FIFO: %s; on socket file: %s\n", rf ? strerror(rf) : "ok",
+         rs < 0 ? "bind failed" : rs ? strerror(rs) : "ok");
+  return 0;
+}
+static int i_exchange(void) {
+  /* Turn a regular file into a link to a store entry in one step: a
+   * symlink is prepared at the store name pointing at itself, then the two
+   * names are exchanged. */
+  char a[1300], st[1300], buf[64] = {0};
+  snprintf(a, sizeof a, "%s/i-file", dir);
+  snprintf(st, sizeof st, "%s/i-store", dir);
+  unlink(a);
+  unlink(st);
+  int fd = open(a, O_CREAT | O_WRONLY, 0600);
+  if (fd < 0 || write(fd, "content", 7) != 7) return errno;
+  close(fd);
+  if (symlink(st, st)) return errno;
+  if (syscall(SYS_renameat2, AT_FDCWD, a, AT_FDCWD, st, 2 /* RENAME_EXCHANGE */)) return errno;
+  char l[1300] = {0};
+  if (readlink(a, l, sizeof l - 1) < 0) return errno;
+  fd = open(a, O_RDONLY);
+  if (fd < 0) return errno;
+  if (read(fd, buf, sizeof buf - 1) < 0) return errno;
+  printf("    after exchange: name is a link to the store: %s, reads: %s\n", strcmp(l, st) ? "no" : "yes", buf);
+  return (!strcmp(l, st) && !strcmp(buf, "content")) ? 0 : WRONG;
+}
+
+struct sleeper { int kind; long rc; int err; long ms; };
+static int g_rep[2];
+static void *sleeper_thread(void *arg) {
+  struct sleeper r = {(int)(long)arg, 0, 0, 0};
+  long t = now_ns();
+  if (r.kind == 0) {
+    int ep = epoll_create1(0);
+    struct epoll_event ev;
+    r.rc = epoll_wait(ep, &ev, 1, 1500);
+  } else if (r.kind == 1) {
+    struct timespec ts = {1, 200000000};
+    r.rc = nanosleep(&ts, 0);
+  } else if (r.kind == 2) {
+    int p[2];
+    if (pipe(p)) return 0;
+    struct pollfd pf = {p[0], POLLIN, 0};
+    r.rc = poll(&pf, 1, 1300);
+  } else {
+    int p[2];
+    if (pipe(p)) return 0;
+    struct timeval tv = {1, 400000};
+    fd_set fs;
+    FD_ZERO(&fs);
+    FD_SET(p[0], &fs);
+    r.rc = select(p[0] + 1, &fs, 0, 0, &tv);
+  }
+  r.err = r.rc < 0 ? errno : 0;
+  r.ms = (now_ns() - t) / 1000000;
+  if (write(g_rep[1], &r, sizeof r) != sizeof r) {}
+  return 0;
+}
+static int i_freeze(void) {
+  char b[16] = {0};
+  int y = open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY);
+  if (y >= 0) { if (read(y, b, sizeof b - 1) < 0) b[0] = 0; close(y); }
+  printf("    yama ptrace_scope: %s\n", y < 0 ? strerror(errno) : b);
+  if (pipe(g_rep)) return errno;
+  int gp[2];
+  if (pipe(gp)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    pid_t g = fork();
+    if (g == 0) {
+      pthread_t t[3];
+      for (long k = 1; k < 4; k++) pthread_create(&t[k - 1], 0, sleeper_thread, (void *)k);
+      sleeper_thread((void *)0);
+      for (int k = 0; k < 3; k++) pthread_join(t[k], 0);
+      _exit(0);
+    }
+    if (write(gp[1], &g, sizeof g) != sizeof g) _exit(1);
+    waitpid(g, 0, 0);
+    _exit(0);
+  }
+  pid_t g;
+  if (read(gp[0], &g, sizeof g) != sizeof g) return WRONG;
+  usleep(300000);
+  char td[64];
+  snprintf(td, sizeof td, "/proc/%d/task", g);
+  DIR *d = opendir(td);
+  if (!d) return errno;
+  pid_t tids[16];
+  int n = 0, seized = 0, stopped = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) && n < 16) if (e->d_name[0] != '.') tids[n++] = atoi(e->d_name);
+  closedir(d);
+  long t0 = now_ns();
+  for (int i = 0; i < n; i++) {
+    if (ptrace(PTRACE_SEIZE, tids[i], 0, 0)) { printf("    seize thread %d of grandchild: %s\n", tids[i], strerror(errno)); continue; }
+    seized++;
+    ptrace(PTRACE_INTERRUPT, tids[i], 0, 0);
+  }
+  printf("    nr of each frozen thread (x8 or orig_rax):");
+  for (int i = 0; i < n; i++) {
+    int st;
+    if (waitpid(tids[i], &st, __WALL) == tids[i] && WIFSTOPPED(st)) { stopped++; printf(" %ld", tracee_nr(tids[i])); }
+  }
+  printf("\n    threads %d, seized %d, stopped %d, freeze took %ld us\n", n, seized, stopped, (now_ns() - t0) / 1000);
+  usleep(400000);
+  for (int i = 0; i < n; i++) ptrace(PTRACE_DETACH, tids[i], 0, 0);
+  const char *nm[] = {"epoll_wait 1500ms", "nanosleep 1200ms", "poll 1300ms", "select 1400ms"};
+  for (int k = 0; k < 4; k++) {
+    struct sleeper r;
+    struct pollfd pf = {g_rep[0], POLLIN, 0};
+    if (poll(&pf, 1, 4000) <= 0 || read(g_rep[0], &r, sizeof r) != sizeof r) break;
+    printf("    %-18s returned %ld %s after %ld ms\n", nm[r.kind], r.rc, r.err ? strerror(r.err) : "", r.ms);
+  }
+  waitpid(c, 0, 0);
+  return seized == n && n > 0 ? 0 : WRONG;
+}
+static void on_usr1(int s) { (void)s; }
+static void traced_work(int out) {
+  signal(SIGUSR1, on_usr1);
+  long t = now_ns();
+  for (int i = 0; i < 2000; i++) raise(SIGUSR1);
+  long sig_ns = (now_ns() - t) / 2000;
+  t = now_ns();
+  for (int i = 0; i < 200; i++) {
+    pid_t k = fork();
+    if (k == 0) _exit(0);
+    waitpid(k, 0, 0);
+  }
+  long fork_us = (now_ns() - t) / 200 / 1000;
+  long r[2] = {sig_ns, fork_us};
+  if (write(out, r, sizeof r) != sizeof r) {}
+}
+static int i_tracer_cost(void) {
+  int p[2];
+  if (pipe(p)) return errno;
+  pid_t x = fork();
+  if (x == 0) { traced_work(p[1]); _exit(0); }
+  long base[2];
+  if (read(p[0], base, sizeof base) != sizeof base) return WRONG;
+  waitpid(x, 0, 0);
+  x = fork();
+  if (x == 0) { raise(SIGSTOP); traced_work(p[1]); _exit(0); }
+  int st;
+  waitpid(x, &st, WUNTRACED);
+  if (ptrace(PTRACE_SEIZE, x, 0, PTRACE_O_TRACEFORK | PTRACE_O_TRACEEXIT | PTRACE_O_EXITKILL)) return errno;
+  kill(x, SIGCONT);
+  for (;;) {
+    pid_t w = waitpid(-1, &st, __WALL);
+    if (w < 0) break;
+    if (w == x && (WIFEXITED(st) || WIFSIGNALED(st))) break;
+    if (!WIFSTOPPED(st)) continue;
+    int sig = WSTOPSIG(st), ev = st >> 16;
+    int inject = (ev == 0 && sig != SIGSTOP && sig != SIGTRAP) ? sig : 0;
+    if (ev == PTRACE_EVENT_STOP) inject = 0;
+    if (ev == 0 && sig == SIGCONT) inject = SIGCONT;
+    ptrace(PTRACE_CONT, w, 0, inject);
+  }
+  long tr[2];
+  struct pollfd pf = {p[0], POLLIN, 0};
+  if (poll(&pf, 1, 3000) <= 0 || read(p[0], tr, sizeof tr) != sizeof tr) return WRONG;
+  printf("    caught signal: %ld ns untraced, %ld ns under a tracer\n", base[0], tr[0]);
+  printf("    fork+exit+wait: %ld us untraced, %ld us under a tracer\n", base[1], tr[1]);
+  return 0;
+}
+static int i_getfd(void) {
+  int p[2];
+  if (pipe(p)) return errno;
+  pid_t c = fork();
+  if (c == 0) { pause(); _exit(0); }
+  int pfd = (int)syscall(434, c, 0);
+  int r = pfd < 0 ? errno : 0;
+  int fd = pfd < 0 ? -1 : (int)syscall(438 /* pidfd_getfd */, pfd, p[0], 0);
+  if (pfd >= 0 && fd < 0) r = errno;
+  kill(c, SIGKILL);
+  waitpid(c, 0, 0);
+  printf("    pidfd_getfd of a child's descriptor: %s\n", r ? strerror(r) : "ok");
+  return r;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -831,5 +1030,12 @@ int main(int argc, char **argv) {
   guarded("address space layout", h_space);
   guarded("GPU device nodes", h_gpu);
   guarded("page hashing speed", h_hash_speed);
+
+  printf("\n-- I. second review --\n");
+  guarded("xattrs on FIFO and socket", i_xattr_special);
+  guarded("atomic exchange into a link", i_exchange);
+  guarded("freeze a grandchild with ptrace", i_freeze);
+  guarded("cost of a permanent tracer", i_tracer_cost);
+  guarded("pidfd_getfd", i_getfd);
   return 0;
 }

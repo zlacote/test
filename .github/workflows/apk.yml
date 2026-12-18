@@ -7,6 +7,7 @@ on:
       - 'android/**'
       - 'launcher/**'
       - 'probe/**'
+      - 'tools/**'
       - '.github/workflows/apk.yml'
   workflow_dispatch:
 
@@ -54,6 +55,13 @@ jobs:
           cid=$(docker create --platform linux/arm64 debian:trixie-slim)
           docker export "$cid" > android/app/src/main/assets/rootfs.tar
           ls -la android/app/src/main/assets | tee -a build_out/build.log
+
+      - name: Survey syscall instruction sites in the rootfs
+        run: |
+          sudo apt-get install -y -qq binutils-aarch64-linux-gnu >/dev/null
+          mkdir -p /tmp/rootfs && tar -xf android/app/src/main/assets/rootfs.tar -C /tmp/rootfs 2>/dev/null || true
+          echo "=== svc survey ===" | tee -a build_out/build.log
+          python3 tools/svc-scan.py aarch64-linux-gnu-objdump /tmp/rootfs/usr 2>&1 | tail -n 40 | tee -a build_out/build.log
 
       - name: Native executables
         run: bash android/native.sh 2>&1 | tee -a build_out/build.log
