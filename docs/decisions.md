@@ -262,11 +262,11 @@ of avoiding them. *Rejected:* accepting the kill as "the one limit".
 dying app process together with its child processes; container processes
 must not be children of the UI. No downside found.
 
-**E3. Engine grouping is a user setting: shared (default, with a warning)
-or one per session (with the measured cost shown) [2.2].** The author asked
-for a choice. Each engine is an Android process with its own memory, and
-memory is what gets apps killed; with snapshots a kill loses only the time
-since the last one in either mode, so the cheaper mode is the default.
+**E3. Engine grouping is a user setting: one per session (default) or
+shared (with a warning) [2.2].** The author asked for a choice. The default
+was first "shared", on a guess of 10-20 MB per engine; the measurement gave
+~3 MB private (~4 MB proportional), so separate engines cost almost nothing
+and became the default. Engines are kept lean (no UI, no extra libraries).
 
 **E4. Snapshots written by each process's own runtime after a
 container-wide stop [9].** Consistent across processes, no ptrace (B1).
@@ -364,8 +364,32 @@ node is reachable (Adreno `/dev/kgsl-3d0` opens); audio through a helper
 to AAudio [6].** Forwarding works on every device; native is faster where
 possible; DRI nodes are denied.
 
-**G10. App updates: snapshot first, then the user is warned that
-processes stop [7].** Android stops all app processes on update.
+**G10. App updates: the periodic snapshot survives the update; restore
+afterwards [7, 9].** Android stops all app processes on update and gives
+the app no notice beforehand (store auto-updates included). *Rejected:*
+"snapshot just before the update" and "warn before updating" - impossible
+without notice (an earlier version of the design claimed both).
+
+**G12. Snapshot format is versioned; the runtime range is never saved as
+memory; the engine ABI only grows [5, 9].** A snapshot taken before an app
+update is restored by a newer runtime, and an accelerator inside the saved
+program may be older than the engine. *Rejected:* saving whole process
+memory including the runtime - the old runtime's file is gone after the
+update and its state layout may differ.
+
+**G13. Snapshot pause, size and space [9].** Hashing measured at ~6 ms per
+100 MB on the device, so the stop is short. Zero pages skipped, pages
+compressed, free space checked first: the reference device had ~1.2 GB
+free. Writing happens during the stop because memory pressure, the main
+trigger, leaves no memory to copy into. *Rejected:* copying changed pages
+to memory and writing after resuming - needs memory exactly when there is
+none.
+
+**G14. Foreground service type `specialUse`; notification permission asked
+at onboarding [7].** A terminal running user programs fits no specific
+type; `dataSync` has a daily time limit. Restores start at once only where
+Android allows starting a foreground service; otherwise when the user next
+opens Ayana.
 
 **G11. LGPL: the patched glibc source is published [7].**
 
@@ -374,5 +398,5 @@ processes stop [7].** Android stops all app processes on update.
 
 - Whether the engine is written in C now or directly in Reca: waiting for
   the author.
-- Measurements pending in the test app: page hashing speed on the device,
-  private memory of an idle engine process.
+- Store-policy acceptance of `specialUse` for distribution through Google
+  Play is unknown until submission; other stores have no such review.

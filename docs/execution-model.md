@@ -123,15 +123,18 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
 - **Engine processes**: each runs a foreground service and is the parent and
   child subreaper of the container processes it starts. Engine processes
   are kept lean (no UI, no libraries beyond the service), so their real
-  cost is the private memory of an idle Android process (measured by the
-  test app). The grouping is a user setting:
+  cost is the private memory of an idle Android process: ~3 MB private,
+  ~4 MB proportional (measured; the rest is shared with every app). The
+  grouping is a user setting:
   - *shared*: one engine for all sessions; cheapest; the user is told that
     Android killing it ends every session at once;
   - *separate*: one engine per terminal session; a session killed by
     Android does not take the others with it; the setting shows the measured
     cost per session.
-  The default is *shared*: with snapshots (9) a kill loses only the time
-  since the last snapshot either way.
+  The default is *separate*: at ~4 MB per session the protection costs
+  almost nothing.
+- The UI process is frozen by Android when it is in the background (cached
+  app freezer); the engines are not, because they run foreground services.
 - Container state is never owned by an engine process: it lives in a shared
   state file (4.5), so any engine can serve any container and a dead engine
   loses only its own processes.
@@ -495,6 +498,10 @@ long ayana_engine_snapshot(struct ayana_proc *p, int writer_fd, int incremental)
 long ayana_engine_restore(struct ayana_proc *p, int reader_fd);
 ```
 
+The interface is versioned and only grows: a function, once published, is
+never changed or removed, because an accelerator inside a restored program
+(9) may be older than the running engine.
+
 Constraints on the engine:
 - callable from a signal handler: async-signal-safe, reentrant, any thread;
 - no heap allocation; memory only from preallocated arenas;
@@ -533,8 +540,8 @@ What a distribution needs beyond the image, as data:
   when it approaches the threshold. It also shows the container's memory
   use.
 - Lifecycle: foreground service in each engine process; first-run guide to
-  the battery optimization exemption and to the developer option "Disable
-  child process restrictions".
+  the notification permission, the battery optimization exemption and the
+  developer option "Disable child process restrictions".
 - Files: optional "all files access" permission; when granted, shared storage
   is a `passthrough` row (default `/sdcard`). Which folders appear is decided
   by the mount table.
@@ -562,8 +569,14 @@ What a distribution needs beyond the image, as data:
   seccomp tags, `clone3` semantics). No fallback code for older kernels.
 - Images are downloaded on first start from an OCI registry; Debian stable
   is the default. Any image works; images with an accelerated libc use it.
-- An app update stops all container processes (Android behaviour); the user
-  is warned before updating, and a snapshot is taken first (9).
+- An app update stops all container processes (Android behaviour). An app
+  gets no notice before an update (store auto-updates included), so no
+  snapshot can be taken at that moment: the periodic snapshot is what
+  survives, and sessions are restored after the update (9). Onboarding
+  mentions that auto-update can be turned off for Ayana.
+- Foreground service type: `specialUse` (a terminal running user programs
+  fits no other type; it has no daily time limit, unlike `dataSync`).
+  Android 13+ asks for the notification permission; onboarding asks for it.
 - The platform's blocked-syscall list differs per device; it is measured on
   first start (~1 s) and again whenever the Android build fingerprint
   changes. The same pass measures the address space layout (4.5) and the
@@ -625,18 +638,36 @@ last save.
   by write-protecting pages was rejected: it is visible (page permissions in
   `maps`), collides with programs that use SIGSEGV themselves (JVMs, JITs)
   and costs ~8 us on the first write to each page.
-- **When**: on memory pressure from the bridge, before an app update, when
-  the app goes to the background, and periodically. The period is a user
+- **When**: on memory pressure from the bridge, when the app goes to the
+  background, and periodically. The period is a user
   setting, anything from a few seconds to several hours, or off; the
   default is every 5 minutes. The bridge shows the cost of the chosen
   period (snapshot size, pause per snapshot, data written per hour, which
   matters for flash wear).
-- **Storage**: the last complete snapshot plus one in progress; the switch
-  is atomic, so a kill during writing leaves the previous one intact.
+- **Pause**: the container stays stopped while pages are hashed (~6 ms per
+  100 MB on the device) and changed pages are written. Under memory
+  pressure there is no spare memory to copy into, so writing happens during
+  the stop; the pause is shown to the user.
+- **Storage**: zero pages are not written; other pages are compressed with
+  a fast compressor. The last complete snapshot plus one in progress; the
+  switch is atomic, so a kill during writing leaves the previous one
+  intact. Before writing, the expected size is checked against free space;
+  if it does not fit, the snapshot is skipped and the user is warned
+  (phones often have little free space: ~1.2 GB on the reference device).
+- **Format across app versions**: a snapshot must restore after an app
+  update, and the update replaces the runtime. So the runtime's own range is
+  never saved as memory; the runtime's state (virtual credentials, signal
+  dispositions, descriptor records, namespaces) is written in a versioned
+  format that newer runtimes read. The engine ABI used by the accelerator
+  (which is part of the program's memory) only ever grows, never changes,
+  so an old accelerator in a restored program works with a newer engine.
 - **Restore**: an engine recreates the process tree in order (parents before
   children, sessions and process groups), maps memory, recreates
   descriptors and threads, and resumes. Real numbers are new; virtual ones
-  are kept (3.3).
+  are kept (3.3). Android does not let an app start a foreground service
+  from the background, so restore starts at once where Android allows it
+  (the app visible, a sticky service restart) and otherwise when the user
+  next opens Ayana.
 - **Consistency with files**: files on disk keep changing after a snapshot,
   so a process restored with older memory could disagree with newer files
   (a database whose file moved on). For every file a process had open for
@@ -653,7 +684,8 @@ last save.
 Exact extent of everything that still differs from Linux. Each is outside
 the container's control or has no emulation that would be correct.
 
-- Android killing the whole app loses the work since the last snapshot.
+- Android killing the whole app, or an app update, loses the work since the
+  last snapshot.
 - A process restored from a snapshot whose writable files changed is
   restarted instead (9).
 - A cross-process robust mutex in a program without the accelerator, whose
@@ -737,9 +769,8 @@ the container's control or has no emulation that would be correct.
 | ICMP datagram socket | allowed; raw: denied |
 | Debian 13 with the prototype | bash, perl, python3 (threads), git over HTTPS, apt update, apt install of 52 packages, dpkg reinstall, ldconfig (static) |
 
-Pending verification in the test app: page hashing speed (the snapshot
-pause per 100 MB; ~9 ms on a desktop host) and the private memory of an
-idle engine process.
+Measured for snapshots and engines: page hashing 15.6 GB/s (~6 ms per
+100 MB); an idle engine process ~3 MB private, ~4 MB proportional memory.
 
 Costs on device: plain syscall 0.21-0.27 us, trapped 0.92-0.96 us; getxattr
 2.5-3.7 us; stat 1.7-2.0 us; process start through the runtime ~1.5 ms.
