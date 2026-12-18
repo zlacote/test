@@ -8,6 +8,8 @@ import android.net.LinkProperties;
 import android.net.Network;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.StatFs;
+import android.os.storage.StorageManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.system.ErrnoException;
@@ -101,6 +103,7 @@ public class MainActivity extends Activity {
                 append("extracted in " + (System.currentTimeMillis() - t0) + " ms");
             }
             writeText(new File(rootfs, "etc/resolv.conf"), resolvConf());
+            append(storageReport());
             append("phantom process monitor setting: "
                     + Settings.Global.getString(getContentResolver(), "settings_enable_monitor_phantom_procs"));
             File script = new File(getFilesDir(), "apptest.sh");
@@ -125,6 +128,20 @@ public class MainActivity extends Activity {
         }
         saveReport();
         runOnUiThread(() -> button.setEnabled(true));
+    }
+
+    /** What the app sees as free space: raw free blocks and what Android would make available (clearing caches). */
+    private String storageReport() {
+        try {
+            StatFs fs = new StatFs(getFilesDir().getPath());
+            StorageManager sm = getSystemService(StorageManager.class);
+            java.util.UUID id = sm.getUuidForPath(getFilesDir());
+            return "storage: available " + (fs.getAvailableBytes() >> 20) + " MB, total " + (fs.getTotalBytes() >> 20)
+                    + " MB, allocatable " + (sm.getAllocatableBytes(id) >> 20) + " MB, cache quota "
+                    + (sm.getCacheQuotaBytes(id) >> 20) + " MB";
+        } catch (Throwable e) {
+            return "storage: " + e;
+        }
     }
 
     /** DNS servers of the active network first (what Android itself uses), public ones as fallback. */

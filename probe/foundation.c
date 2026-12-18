@@ -5,6 +5,8 @@
  *   C. seccomp trap data when filters stack: SIGSYS virtualization.
  *   D. trap delivery on a tiny thread stack, with and without sigaltstack.
  *   E. cost of one seccomp trap and of in-root resolution.
+ *   F. kernel services a full Linux userland needs: pty, unix sockets,
+ *      shared futex, inotify, subreaper, ptrace, O_TMPFILE, limits, space.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -25,6 +27,16 @@
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
+#include <sys/inotify.h>
+#include <sys/ptrace.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/statfs.h>
+#include <sys/uio.h>
+#include <sys/un.h>
+#include <linux/futex.h>
+#include <termios.h>
+#include <sys/ioctl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 
@@ -315,6 +327,157 @@ static int e_resolve_cost(void) {
   return 0;
 }
 
+/* ---------------- F. kernel services ---------------- */
+static int f_pty(void) {
+  int m = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+  if (m < 0) return errno;
+  if (grantpt(m) || unlockpt(m)) return errno;
+  char *n = ptsname(m);
+  if (!n) return errno;
+  pid_t p = fork();
+  if (p == 0) {
+    setsid();
+    int s = open(n, O_RDWR); /* becomes the controlling terminal */
+    if (s < 0) _exit(1);
+    if (ioctl(s, TIOCSCTTY, 0)) _exit(2);
+    if (write(s, "pty-ok\n", 7) != 7) _exit(3);
+    _exit(0);
+  }
+  char b[32] = {0};
+  usleep(100000);
+  ssize_t k = read(m, b, sizeof b - 1);
+  int st = 0;
+  waitpid(p, &st, 0);
+  printf("    pty %s, child status %d, read: %.*s", n, WEXITSTATUS(st), (int)(k > 0 ? k : 0), b);
+  if (k <= 0 || !strstr(b, "pty-ok")) printf("\n");
+  return (WEXITSTATUS(st) == 0 && k > 0) ? 0 : WRONG;
+}
+static int unix_pair(struct sockaddr_un *a, socklen_t len) {
+  int s = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (s < 0) return errno;
+  if (bind(s, (struct sockaddr *)a, len) || listen(s, 1)) return errno;
+  int c = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (connect(c, (struct sockaddr *)a, len)) return errno;
+  int x = accept(s, 0, 0);
+  if (x < 0) return errno;
+  if (write(c, "hi", 2) != 2) return errno;
+  char b[2];
+  return read(x, b, 2) == 2 ? 0 : WRONG;
+}
+static int f_unix_path(void) {
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "%s/sock", dir);
+  unlink(a.sun_path);
+  printf("    socket path length %zu of %zu\n", strlen(a.sun_path), sizeof a.sun_path - 1);
+  int r = unix_pair(&a, sizeof a);
+  unlink(a.sun_path);
+  return r;
+}
+static int f_unix_abstract(void) {
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  const char name[] = "ayana-probe-abstract";
+  memcpy(a.sun_path + 1, name, sizeof name - 1);
+  return unix_pair(&a, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + sizeof name - 1));
+}
+static int f_shared_futex(void) {
+  int fd = (int)syscall(__NR_memfd_create, "ayana-futex", 0);
+  if (fd < 0 || ftruncate(fd, 4096)) return errno;
+  volatile int *w = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (w == MAP_FAILED) return errno;
+  *w = 0;
+  pid_t p = fork();
+  if (p == 0) {
+    usleep(100000);
+    *w = 1;
+    syscall(__NR_futex, w, FUTEX_WAKE, 1, 0, 0, 0); /* shared, not FUTEX_PRIVATE */
+    _exit(0);
+  }
+  struct timespec to = {3, 0};
+  long t0 = now_ns();
+  while (*w == 0) syscall(__NR_futex, w, FUTEX_WAIT, 0, &to, 0, 0);
+  waitpid(p, 0, 0);
+  printf("    woken across processes after %ld ms\n", (now_ns() - t0) / 1000000);
+  return 0;
+}
+static int f_inotify(void) {
+  int in = inotify_init1(IN_NONBLOCK);
+  if (in < 0) return errno;
+  if (inotify_add_watch(in, dir, IN_CREATE) < 0) return errno;
+  char p[1400];
+  snprintf(p, sizeof p, "%s/inotify-file", dir);
+  close(open(p, O_CREAT | O_WRONLY, 0644));
+  unlink(p);
+  char b[4096];
+  usleep(50000);
+  return read(in, b, sizeof b) > 0 ? 0 : WRONG;
+}
+static int f_subreaper(void) { return prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) ? errno : 0; }
+static int f_ptrace(void) {
+  static volatile long secret = 0x5eed;
+  pid_t p = fork();
+  if (p == 0) {
+    if (ptrace(PTRACE_TRACEME, 0, 0, 0)) _exit(10);
+    raise(SIGSTOP);
+    _exit(0);
+  }
+  int st = 0;
+  waitpid(p, &st, 0);
+  if (!WIFSTOPPED(st)) return WRONG;
+  long v = 0;
+  struct iovec l = {&v, sizeof v}, r = {(void *)&secret, sizeof v};
+  long n = process_vm_readv(p, &l, 1, &r, 1, 0);
+  printf("    traced child stopped; process_vm_readv %s (0x%lx)\n", n == sizeof v ? "ok" : strerror(errno), v);
+  ptrace(PTRACE_CONT, p, 0, 0);
+  waitpid(p, &st, 0);
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : WRONG;
+}
+static int f_tmpfile(void) {
+  int f = open(dir, O_TMPFILE | O_RDWR, 0600);
+  if (f < 0) return errno;
+  return write(f, "x", 1) == 1 ? 0 : errno;
+}
+static int f_xattr_sizes(void) {
+  char p[1400];
+  snprintf(p, sizeof p, "%s/xattr-size", dir);
+  close(open(p, O_CREAT | O_WRONLY, 0644));
+  static char v[16384];
+  memset(v, 'a', sizeof v);
+  int best = 0;
+  for (int sz = 64; sz <= 16384; sz *= 2)
+    if (!setxattr(p, "user.ayana.size", v, sz, 0)) best = sz;
+  char b[64];
+  enum { N = 20000 };
+  long t0 = now_ns();
+  for (int i = 0; i < N; i++) getxattr(p, "user.ayana.none", b, sizeof b);
+  long miss = (now_ns() - t0) / N;
+  setxattr(p, "user.ayana.small", "uid=0", 5, 0);
+  t0 = now_ns();
+  for (int i = 0; i < N; i++) getxattr(p, "user.ayana.small", b, sizeof b);
+  long hit = (now_ns() - t0) / N;
+  struct stat st;
+  t0 = now_ns();
+  for (int i = 0; i < N; i++) stat(p, &st);
+  long sstat = (now_ns() - t0) / N;
+  unlink(p);
+  printf("    largest value stored: %d bytes; getxattr absent %ld ns, present %ld ns; stat %ld ns\n", best, miss, hit, sstat);
+  return best ? 0 : WRONG;
+}
+static int f_limits(void) {
+  struct rlimit r;
+  getrlimit(RLIMIT_NOFILE, &r);
+  printf("    open files: %ld / %ld", (long)r.rlim_cur, (long)r.rlim_max);
+  getrlimit(RLIMIT_NPROC, &r);
+  printf("; processes: %ld / %ld", (long)r.rlim_cur, (long)r.rlim_max);
+  getrlimit(RLIMIT_STACK, &r);
+  printf("; stack: %ld KB\n", (long)r.rlim_cur / 1024);
+  struct statfs fs;
+  if (statfs(dir, &fs)) return errno;
+  printf("    statfs: free %lld MB, available %lld MB, total %lld MB\n",
+         (long long)fs.f_bfree * fs.f_bsize >> 20, (long long)fs.f_bavail * fs.f_bsize >> 20,
+         (long long)fs.f_blocks * fs.f_bsize >> 20);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -347,5 +510,17 @@ int main(int argc, char **argv) {
   printf("\n-- E. costs --\n");
   guarded("trap cost", e_trap_cost);
   guarded("in-root resolution cost", e_resolve_cost);
+
+  printf("\n-- F. kernel services --\n");
+  guarded("pty + controlling terminal", f_pty);
+  guarded("unix socket, path", f_unix_path);
+  guarded("unix socket, abstract name", f_unix_abstract);
+  guarded("shared futex across fork", f_shared_futex);
+  guarded("inotify", f_inotify);
+  guarded("child subreaper", f_subreaper);
+  guarded("ptrace own child", f_ptrace);
+  guarded("O_TMPFILE", f_tmpfile);
+  guarded("xattr sizes and cost", f_xattr_sizes);
+  guarded("limits and free space", f_limits);
   return 0;
 }

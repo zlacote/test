@@ -6,14 +6,15 @@ RUN="$LIB/libayanarun.so"
 PROBE="$LIB/libayanaprobe.so"
 TRUEBIN="$LIB/libayanatrue.so"
 FOUND="$LIB/libayanafound.so"
+TRUE32="$LIB/libayanatrue32.so"
 LD="$R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 LP="$R/usr/lib/aarch64-linux-gnu"
 # The lib dir path contains "=" (/data/app/~~xxx==/...), which env(1) would
 # read as a variable assignment. A symlink gives the launcher a clean name;
 # exec through it is still an exec of the file in the lib dir.
-RUNL="$TMPDIR/ayana-run"
+RUNL="$HOME/ayana-run"
 ln -sf "$RUN" "$RUNL"
-export RUN RUNL PROBE TRUEBIN FOUND LD LP R
+export RUN RUNL PROBE TRUEBIN TRUE32 FOUND LD LP R
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -33,7 +34,8 @@ BT="$BENV"' AYANA_TRACE=1 "$RUNL" --root "$R" /lib/ld-linux-aarch64.so.1 /usr/bi
 
 sec "0. foundation (engine design checks)"
 mkdir -p "$TMPDIR/found"
-run '"$FOUND" "$TMPDIR/found"' 60
+run '"$FOUND" "$TMPDIR/found"' 90
+run 'getprop ro.product.cpu.abilist32; "$TRUE32"; echo "32-bit program rc=$?"'
 
 sec "1. app sandbox"
 run 'id; cat /proc/self/attr/current; echo'
