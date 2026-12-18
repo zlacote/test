@@ -183,6 +183,14 @@ One table of `virtual prefix -> backend` per mount namespace. Backends:
   of `/dev/fuse`.
 - `bridge`: a folder served through Android APIs (storage access framework).
 
+Shared storage (`/sdcard`) is a FUSE filesystem on Android: no xattrs, no
+symlinks, no real permissions, case-insensitive names. Its `passthrough`
+row therefore behaves exactly like Linux mounting such a filesystem (vfat
+with the `quiet` option): chmod and chown succeed without effect, stat shows
+the default user as owner with fixed modes, symlink creation fails with
+EPERM, names that differ only in case are the same file. No `user.ayana.*`
+is written there.
+
 `mount`, `umount2` and the new mount API add and remove rows; mount
 propagation flags are honoured between namespaces. Rows can change at run
 time and are shared through the shared state file.
@@ -213,6 +221,16 @@ time and are shared through the shared state file.
   writes it from the tar headers. Absent xattr means "owned by root, real
   mode". Reads are cached by the runtime keyed by (dev, inode, ctime),
   because one getxattr costs more than a stat (2.5 us vs 2.0 us on device).
+- Symlinks, FIFOs and socket files cannot carry `user.*` xattrs (verified
+  for symlinks; FIFOs and sockets on a host, device probe pending). They
+  stay real kernel objects (path resolution depends on that). The few that
+  are not owned by root (in /home, /tmp, /run) get their metadata in a
+  table in `/.ayana` keyed by inode number, which survives renames; each
+  entry also records the object's ctime, so an inode number reused after a
+  deletion is never matched. The runtime removes the entry on unlink, and
+  the start-of-container check (11, hard links) drops stale ones.
+- The runtime's caches are only caches: they are dropped or revalidated
+  after fork and never trusted across processes.
 
 ### 3.3 PID namespace
 - **Virtual numbers equal the real ones by default.** Translation is the
@@ -240,10 +258,8 @@ time and are shared through the shared state file.
   numbers in translated processes; the kernel cannot interpret them, so for
   those processes the PI futex operations are carried out by the engine
   (3.6).
-- Signal delivery to translated processes passes through a runtime
-  trampoline (rt_sigaction is trapped anyway) that rewrites `si_pid` before
-  the program's handler runs. Untranslated processes get their handlers
-  installed directly.
+- `si_pid` in signals delivered to translated processes is rewritten by the
+  runtime's handler trampoline (4.4) before the program's handler runs.
 
 ### 3.4 IPC, UTS, time, cgroup
 - SysV shared memory, semaphores (with `SEM_UNDO`), message queues and POSIX
@@ -389,10 +405,24 @@ token never appears in them (4.5).
   without a runtime tag is delivered to the program's handler exactly as the
   kernel would. The runtime's filter tags every platform-blocked syscall, so
   an untagged SIGSYS always belongs to the program.
+- Every program handler is installed through a runtime trampoline
+  (rt_sigaction is trapped anyway); the trampoline costs one function call
+  per delivered signal, not a trap.
+- **Signals that arrive while a thread is inside the runtime** (for example
+  during a blocking syscall the engine performs for the program): Linux
+  would show the program's handler a frame at the program's own syscall
+  instruction, with the kernel's restart rules applied. The trampoline
+  builds exactly that frame: the handler runs on the program's stack (or
+  its alternate stack), sees the program's registers and the address of its
+  syscall instruction, and afterwards the syscall is restarted or returns
+  EINTR as the kernel would decide (by `SA_RESTART` and by the syscall's
+  restart class). Without this, glibc's thread cancellation (which checks
+  that the interrupted address lies in its own syscall code) would miss
+  cancellations, and handlers would see the runtime.
 - The program's view of every signal disposition is virtual: default-death
-  handlers (3.6), the reserved parent-death signal and the `si_pid`
-  trampoline (3.3) are invisible to `rt_sigaction` queries, to `sigaltstack`
-  queries and to `/proc/<pid>/status` (SigCgt, SigBlk).
+  handlers (3.6), the reserved parent-death signal and the trampolines are
+  invisible to `rt_sigaction` queries, to `sigaltstack` queries and to
+  `/proc/<pid>/status` (SigCgt, SigBlk).
 
 ### 4.5 Continuity (the runtime stays in every process)
 - SIGSYS is never really blocked or replaced; the program's view is virtual.
@@ -407,26 +437,51 @@ token never appears in them (4.5).
   descriptor, never in argv, environment or auxv. A program the runtime did
   not load would inherit the filter without the handler and die.
 - **Shared state file**: container-wide state that changes at run time
-  (namespace objects, mount rows, process table, hard link counts, SysV
-  objects, cgroup tree) lives in one file per container, mapped shared by
-  every process. Because it is a file, not anonymous memory, it survives
-  the death of any process and of any engine. Every update is crash-safe:
-  written so that a process killed in the middle of an update leaves either
-  the old or the new value (generation counters, single-word commits).
+  (namespace objects, mount rows, process table, SysV objects, cgroup tree)
+  lives in one file per container, mapped shared by every process. Because
+  it is a file, not anonymous memory, it survives the death of any process
+  and of any engine. Writers can be killed at any instruction, and the
+  runtime runs inside signal handlers without an allocator, so the file has
+  a fixed layout and one update protocol:
+  - no pointers: every structure is an array of fixed-size cells;
+  - a process's own row (in the process table) is written only by that
+    process, one atomic word at a time;
+  - every shared table exists twice (active and draft) with one word naming
+    the active copy. Readers take no lock: they read the active copy (and
+    retry if the word changed while they read). A writer takes the table's
+    PI futex lock, copies active to draft, edits the draft, and switches
+    the word in one atomic store. If a writer is killed, the kernel hands
+    the lock to the next writer with owner-died set (verified); that writer
+    discards the draft and starts again from the intact active copy;
+  - the runtime's own locks always hold real kernel thread ids, so the
+    kernel can always interpret them, also in restored processes.
+- **The runtime's state inside one process** (virtual credentials, signal
+  dispositions, descriptor records) follows the same rules: per-thread data
+  is touched only by its own thread; process-wide data uses an active and a
+  draft copy. `fork` in a multithreaded program keeps only the calling
+  thread, which for the child is the same as every other thread dying at
+  once: the child marks the other threads' slots free, discards any draft
+  and resets the runtime's process-internal locks. Nothing waits before
+  fork.
 - **Reserved descriptors**: the runtime's descriptors (root directory,
   shared state, token) sit at the top of the descriptor range. The program
   is told a hard `RLIMIT_NOFILE` that excludes them; `close_range`,
   `closefrom`-style loops, `dup2` onto them and `F_DUPFD` above them are
   handled so the program gets Linux behaviour and the runtime keeps its
   descriptors.
-- **Reserved address range**: the runtime image, gate, stacks and arenas
-  occupy one range chosen at container start in a region the kernel's own
-  placement never uses: between the top of the mmap area and the stack
-  (measured per device; on the reference device the address space is
-  39-bit, mappings grow down from ~0x7860000000, the stack is near
-  0x7ff0000000, and a fixed mapping at 0x7f00000000 succeeds). The kernel
-  already avoids it for non-fixed mappings; fixed mappings into it are
-  refused (10).
+- **Fixed runtime address**: the runtime binary is linked at a fixed address
+  (64-bit: 0x7f00000000; 32-bit: chosen from the 32-bit layout probe). This
+  is what makes the gate's address the same in every process and after
+  every exec: the kernel itself maps the runtime there when executing it,
+  before any of the runtime's code runs, and the inherited filter already
+  allows that address. A runtime placed at a dynamic address would be
+  killed by its own inherited filter on its first syscall after exec. The
+  address lies below every possible stack position (stack randomization on
+  a 39-bit address space stays above ~0x7fc0000000) and inside every
+  Android arm64 address space (39 bits or more). Ordinary mappings never
+  land in the runtime's range because the kernel maps the runtime first;
+  fixed mappings into it are refused (10). The platform census checks that
+  the address is usable on each device.
 - `vfork` children share the parent's memory: they must not modify the
   runtime's per-process records (credentials, virtual signal state); their
   changes are kept separate until exec.
@@ -539,7 +594,8 @@ What a distribution needs beyond the image, as data:
   readable, the kernel's pressure file is not) and triggers snapshots (9)
   when it approaches the threshold. It also shows the container's memory
   use.
-- Lifecycle: foreground service in each engine process; first-run guide to
+- Lifecycle: foreground service in each engine process; automatic wake lock
+  while the container works (9); first-run guide to
   the notification permission, the battery optimization exemption and the
   developer option "Disable child process restrictions".
 - Files: optional "all files access" permission; when granted, shared storage
@@ -605,6 +661,8 @@ virtual (principle 11); nothing shows the runtime.
 | `/proc/<pid>/task/` | the program's threads (the runtime has none of its own) |
 | `/proc` system files (`stat`, `uptime`, `loadavg`, `meminfo`, `cpuinfo`, `version`, `net/*`, `sys/*`) | generated or passthrough per row |
 | rt_sigaction, sigprocmask, sigpending, sigaltstack | virtual signal state (4.4) |
+| the frame a signal handler receives (ucontext: registers, interrupted address) | built by the trampoline as the kernel would build it (4.4) |
+| being frozen for a snapshot | nothing: no program code runs, and interrupted waits continue (9) |
 | ptrace (strace, gdb, ltrace) | virtual ptrace (4.7) |
 | process_vm_readv of another process | real memory; the runtime range reads as unmapped |
 | getauxval, vDSO | as the kernel would give; virtual vDSO only with a clock offset |
@@ -618,9 +676,26 @@ Like a saved game: Ayana periodically writes the state of every running
 container process to disk and, after Android has killed the app, loads the
 last save.
 
-- **Who writes**: each process's own runtime, on a runtime-reserved signal.
-  All processes of a container first stop at a barrier, so the snapshot is
-  consistent across the whole container; no ptrace is used.
+- **Freezing**: the engine stops every thread of its processes with
+  `PTRACE_SEIZE` + `PTRACE_INTERRUPT`, reads registers and memory from
+  outside (`process_vm_readv`, `pidfd_getfd` for descriptors) and detaches.
+  Engines of one container stop together, so the snapshot is consistent
+  across the whole container. A catchable signal is not used: a handler
+  running in the program makes `poll`, `select`, `epoll_wait`, `nanosleep`
+  and others return EINTR, which the program would see.
+- **Exactness of a stop**: a ptrace stop runs no program code, and most
+  sleeping syscalls continue transparently afterwards (verified on a host:
+  `nanosleep`, `poll`). Some do not: `epoll_wait` returns EINTR and
+  `select` extends its timeout by the length of the stop (host
+  measurement; Linux documents the same for stop signals). Therefore
+  **blocking waits are carried out by the engine**: `epoll_wait`/`pwait`,
+  `select`/`pselect`, `ppoll`, `poll` with a non-zero timeout, `nanosleep`,
+  `clock_nanosleep`, futex waits, `sigtimedwait`. The engine knows their
+  original arguments and deadline; when its own stop interrupted one, it
+  continues with the remaining time, invisibly; when a program signal did,
+  the kernel's rules apply (4.4). The same knowledge makes a wait exact
+  after a restore. The cost is one trap per wait, which is a moment the
+  thread is about to sleep anyway.
 - **What is saved**, per process: memory (private mappings by content,
   shared and file mappings by their backing objects, unlinked files by
   content), registers of every thread, descriptor table (files by virtual
@@ -638,12 +713,19 @@ last save.
   by write-protecting pages was rejected: it is visible (page permissions in
   `maps`), collides with programs that use SIGSEGV themselves (JVMs, JITs)
   and costs ~8 us on the first write to each page.
-- **When**: on memory pressure from the bridge, when the app goes to the
-  background, and periodically. The period is a user
-  setting, anything from a few seconds to several hours, or off; the
-  default is every 5 minutes. The bridge shows the cost of the chosen
-  period (snapshot size, pause per snapshot, data written per hour, which
-  matters for flash wear).
+- **When** (by activity, not by a clock): the engine knows when the
+  container is active (processes starting and ending, terminal input, CPU
+  time of its processes). A snapshot is taken when a wave of activity has
+  settled (a few seconds of quiet) and enough time has passed since the
+  last one; immediately when the app goes to the background (the moment
+  before Android usually kills, and the most reliable trigger: polling
+  memory often loses the race with Android's killer); on memory pressure;
+  and by a safety period while the container works without pause (a user
+  setting from a few seconds to several hours, or off; default 5 minutes).
+  An idle container takes no snapshots and costs nothing. Snapshots taken
+  at quiet moments find most files closed, so most processes resume
+  instead of restarting. The bridge shows the cost (size, pause, data
+  written per hour, which matters for flash wear).
 - **Pause**: the container stays stopped while pages are hashed (~6 ms per
   100 MB on the device) and changed pages are written. Under memory
   pressure there is no spare memory to copy into, so writing happens during
@@ -668,15 +750,28 @@ last save.
   from the background, so restore starts at once where Android allows it
   (the app visible, a sticky service restart) and otherwise when the user
   next opens Ayana.
-- **Consistency with files**: files on disk keep changing after a snapshot,
-  so a process restored with older memory could disagree with newer files
-  (a database whose file moved on). For every file a process had open for
-  writing, the snapshot records its ctime. A process whose writable files
-  changed after the snapshot is not resumed; it is treated as crashed (the
-  state every program already has to handle), and the user is told which
-  programs were restarted rather than restored.
+- **Consistency with files**: the disk is never rolled back; whatever was
+  saved stays saved. A restored process must not disagree with its own
+  writes: on Linux a process never forgets what it wrote. Opens are trapped,
+  so the runtime records, per process, every file it has open for writing
+  at the snapshot or opens for writing afterwards, with the file's ctime and
+  size at the snapshot. At restore, for each process:
+  - none of those files changed: it resumes exactly (changes by other
+    processes are the world moving on, which Linux allows at any time);
+  - only append-mode files changed, and every process that wrote them
+    resumes too: they are truncated back to their snapshot size, which
+    undoes exactly the appends that the resumed processes will redo;
+  - otherwise it is restarted as after a crash (the state every program
+    already handles), its files stay as they are, and the user is told.
+  Processes linked by pipes or sockets to a restarted one see it end, as
+  they would on Linux.
 - **What cannot come back**: connections to the outside world (closed, as
   after a network loss; programs reconnect).
+- **Wake lock**: Android lets the CPU sleep with the screen off even with a
+  foreground service, which pauses long builds and servers. The same
+  activity detector holds a partial wake lock while the container works and
+  releases it, after a final snapshot, when the container is quiet. A
+  setting chooses automatic (default), always or never.
 
 --------------------------------------------------------------------------
 ## 10. Remaining seams
@@ -693,6 +788,10 @@ the container's control or has no emulation that would be correct.
   its waiters wait (3.6).
 - A fixed mapping requested inside the runtime's reserved range fails with
   ENOMEM.
+- In code that is not accelerated, socket calls with a timeout set through
+  `SO_RCVTIMEO`/`SO_SNDTIMEO` can return EINTR after a snapshot stop (Linux
+  shows the same after a stop signal); the filter cannot tell such sockets
+  apart without trapping every read and write.
 - Timing: trapped syscalls are slower, which a program can measure.
 - Hardware Android does not give apps (`/dev/kvm`, raw USB without the
   Android permission flow, kernel modules with real effect) is absent;
@@ -719,7 +818,7 @@ the container's control or has no emulation that would be correct.
 | `io_uring_*` (killed) | ENOSYS: libraries fall back to ordinary I/O |
 | `futex_waitv` (killed) | emulated over ordinary futexes |
 | memory policy (`mbind` family), `kcmp`, fanotify, keyrings, `memfd_secret` (killed) | emulated where a program can observe a difference (keyrings, kcmp, fanotify over inotify); neutral success for pure placement hints (mbind) |
-| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented as a regular file with the right link count (stat, lstat, readlink, readdir `d_type`); the store is hidden from listings |
+| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented as a regular file with the right link count in every operation (stat, lstat, readlink, readdir `d_type`, opens with `O_NOFOLLOW`, `RESOLVE_NO_SYMLINKS`, `AT_SYMLINK_NOFOLLOW` calls); the store is hidden from listings. The first link turns a file into a store entry in one atomic step: a symlink to itself is prepared at the store name and the two names are exchanged (`renameat2` `RENAME_EXCHANGE`; verified on a host, device probe pending), so the file never disappears. The link count lives on the store entry; a kill between steps can only leave it too high, and the start-of-container check recounts store links (one pass over symlinks into `/.ayana`) and removes orphans before any program runs |
 | Syscalls the platform kills (SIGSYS) | per the syscall table: emulated, or ENOSYS where every program has a fallback |
 | `clone3` | ENOSYS (4.5) |
 | `/proc` entries denied | `generated` backend (8) |
@@ -769,6 +868,15 @@ the container's control or has no emulation that would be correct.
 | ICMP datagram socket | allowed; raw: denied |
 | Debian 13 with the prototype | bash, perl, python3 (threads), git over HTTPS, apt update, apt install of 52 packages, dpkg reinstall, ldconfig (static) |
 
+Verified on a host, device probe pending (probe I in the test app): user
+xattrs refused on FIFOs and socket files; atomic name exchange into a link;
+freezing all threads of a grandchild with ptrace (seize, interrupt,
+detach), after which `nanosleep` and `poll` continue exactly, `epoll_wait`
+returns EINTR and `select` overruns by the stop's length; a permanent tracer
+costs ~19 us per caught signal (instead of ~1 us) and ~73 us per
+fork+exit; `pidfd_getfd` works; a fixed-address executable at 0x7f00000000
+runs.
+
 Measured for snapshots and engines: page hashing 15.6 GB/s (~6 ms per
 100 MB); an idle engine process ~3 MB private, ~4 MB proportional memory.
 
@@ -780,6 +888,12 @@ Costs on device: plain syscall 0.21-0.27 us, trapped 0.92-0.96 us; getxattr
 
 - Trace mode (environment switch, not visible to programs) reports every
   emulated or platform-blocked syscall once per process.
+- Build checks guard the runtime's invariants, because ordinary-looking C
+  can break them (a hidden lock, thread-local storage, a large stack frame):
+  the runtime binary may reference no external symbol (checked with the
+  symbol table on every build), stack frames have a hard size limit
+  (`-Wframe-larger-than`), and the device probes run on every change of an
+  assumption.
 - Conformance: the same command list runs on a real Linux (CI) and in Ayana;
   outputs are compared, every difference is a model gap or a seam listed in
   10.

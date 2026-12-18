@@ -40,6 +40,11 @@ it [12a].** Several assumptions were wrong when measured (cache directory
 cleared, soft-dirty absent, 32-bit present). *Rejected:* building on
 documentation or on host behaviour alone.
 
+**A6. The runtime's invariants are enforced by the build [12a].** Code
+written with AI help can quietly break async-signal-safety (a hidden lock,
+thread-local storage, a large stack frame). The runtime binary must have
+no external symbols and bounded stack frames, checked on every build.
+
 --------------------------------------------------------------------------
 ## B. Execution mechanism
 
@@ -115,9 +120,31 @@ engine must see are trapped.
 
 **B13. Reserved descriptors and a reserved address range [4.5].** Daemons
 close every descriptor at start (`closefrom`), and programs can map at
-fixed addresses; either would destroy the runtime. The range lies between
-the mmap area and the stack, where the kernel never places mappings on its
-own (measured: 39-bit address space, a fixed map at 0x7f00000000 works).
+fixed addresses; either would destroy the runtime.
+
+**B15. The runtime is linked at a fixed address (64-bit 0x7f00000000)
+[4.5].** After exec the inherited filter allows syscalls only from the
+gate's address, and the kernel resets the SIGSYS handler; a runtime loaded
+at a new address would be killed on its first syscall. With a fixed link
+address the kernel itself places the runtime, gate included, where the
+filter expects it, before any runtime code runs. An earlier version of the
+design said the range was "chosen at container start", which would have
+had exactly that failure (found in an outside review). The address is
+below every stack position of a 39-bit address space and is checked by the
+census. *Rejected:* a dynamic address with a filter exception for the
+first mapping - more rules in the filter for no gain; running new programs
+without the kernel's execve (loading them inside the same process) - see
+B16.
+
+**B16. New programs are started with the kernel's execve, always.**
+*Rejected:* emulating execve inside the process (unmap the old program, map
+the new one, jump), proposed for speed - `vfork` and `posix_spawn` (the
+usual way apt, python and shells start programs) share the parent's memory,
+which only the kernel's exec releases; exec must also destroy the other
+threads, reset signal handlers, close close-on-exec descriptors and more,
+each of which would become an emulation that must be exact. The ~1.5 ms
+start cost is mostly loading libraries, which in-process exec would not
+save.
 
 **B14. Page size read at start [4.0].** 4 KB and 16 KB devices both exist;
 Debian arm64 binaries are 64 KB aligned and work on both.
@@ -160,9 +187,29 @@ crash; in-memory fakeroot state - lost between processes.
 
 **C6. Hard links: content in a hidden store, every name a symlink
 presented as a regular file with the right link count [11].** Hard links
-are denied in app storage, dpkg needs them. *Rejected:* copying on link
-(the prototype's emulation) - writes through one name would not appear
-under the other.
+are denied in app storage, dpkg needs them. The first link converts the
+file with one atomic name exchange, so the file never vanishes for a
+moment; opens with `O_NOFOLLOW` (used by dpkg, tar, ssh) and every other
+"do not follow" operation treat store links as the files they stand for;
+link counts that a kill can leave too high are recounted, and orphans
+removed, before any program runs. *Rejected:* copying on link (the
+prototype's emulation) - writes through one name would not appear under the
+other; converting in two steps (move, then symlink) - the file is missing
+in between.
+
+**C17. Owners of symlinks, FIFOs and socket files in an inode-keyed table
+[3.2].** These objects cannot carry `user.*` xattrs; they must stay real
+objects for path resolution. Almost all are owned by root, which needs no
+record. Inode numbers survive renames; the recorded ctime rules out a
+reused number. *Rejected:* storing them as regular files - breaks in-root
+resolution; a table keyed by path - goes stale on every rename.
+
+**C18. Shared storage behaves like a Linux FAT mount with `quiet` [3.1].**
+On Android it is FUSE without xattrs, symlinks or permissions. chmod and
+chown succeed without effect, as Linux does on such filesystems, so tar,
+cp -a, rsync and git work there; stat tells the truth (fixed modes).
+*Rejected:* returning errors - breaks common tools for no benefit, and is
+not what Linux does with the same kind of filesystem.
 
 **C7. Default user uid 1000 with passwordless sudo; root via `sudo -i`; a
 password can be set [7].** The author's choice: safer against accidents,
@@ -245,6 +292,27 @@ and any engine, and be reachable from several Android processes.
 *Rejected:* a memfd - dies with its holders and must be passed between
 processes.
 
+**D5. Shared state protocol: fixed cells, single-writer rows, active and
+draft copies with a PI lock [4.5].** A writer can be killed at any
+instruction. With one copy, a half-written table would need an undo log,
+which is more complex and error-prone than two copies; without a lock,
+only single words can be updated. The PI lock is handed over by the kernel
+with owner-died when its holder is killed (verified), and the next writer
+discards the draft. Internal locks use real thread ids so the kernel can
+always interpret them. *Rejected:* an ordinary lock - a killed holder
+blocks the container forever; pointers between structures - a torn pointer
+corrupts everything reachable from it.
+
+**D6. fork in a multithreaded program: the child treats the vanished
+threads as dead [4.5].** The runtime lives inside the process, so another
+thread may be inside the runtime when one thread forks; that thread does
+not exist in the child. Per-thread data plus active/draft copies make this
+the same case as D5: the child frees their slots, discards drafts and
+resets internal locks. *Rejected:* making fork wait until no other thread
+is inside the runtime - a thread can stay inside for a long blocking
+syscall, so fork would stall or deadlock (the author rejected "wait a
+microsecond" as fragile).
+
 **D4. Nothing important in the cache directory [principle 10].** Android
 cleared it during a test at 94% storage use, deleting a launcher link
 mid-run. Cache quota is therefore useless to Ayana (the author agreed).
@@ -268,14 +336,33 @@ was first "shared", on a guess of 10-20 MB per engine; the measurement gave
 ~3 MB private (~4 MB proportional), so separate engines cost almost nothing
 and became the default. Engines are kept lean (no UI, no extra libraries).
 
-**E4. Snapshots written by each process's own runtime after a
-container-wide stop [9].** Consistent across processes, no ptrace (B1).
+**E4. Snapshots: the engine freezes its processes with ptrace for the
+duration of the snapshot and reads them from outside [9].** The earlier
+design stopped processes with a catchable runtime signal; a handler
+running in the program makes sleeping calls return EINTR, which breaks
+exactness (found in an outside review; the author: exactness must be
+absolute). A ptrace stop runs no program code. It is not completely
+invisible either: measured on a host, `epoll_wait` returns EINTR and
+`select` overruns by the stop's length (Linux documents the same for stop
+signals), while `nanosleep` and `poll` continue exactly. So blocking waits
+are performed by the engine, which knows their deadlines and continues
+them after its own stops, and after a restore. B1 does not apply: the
+tracer is attached only for the milliseconds of a snapshot. *Rejected:* a
+catchable signal; a ptrace stop alone, claimed to be invisible (the
+measurement shows otherwise); trapping every read and write to cover
+sockets with timeouts - the cost lands on the hottest calls (remaining
+seam listed instead).
 
-**E5. Snapshot period is any value from seconds to hours, or off; default
-5 minutes; extra snapshots on memory pressure, before updates and when the
-app goes to the background [9].** The author wants the user to choose; the
-default balances lost work against flash wear, and the dangerous moments
-are covered by the triggers anyway. The cost of the chosen period is shown.
+**E5. Snapshots by activity: after a wave of activity settles, at once
+when the app goes to the background, on memory pressure, and by a safety
+period during long uninterrupted work (user setting from seconds to hours
+or off; default 5 minutes) [9].** The author's idea ("by actions, not by
+time"). An idle container costs nothing; quiet moments are when most files
+are closed, so most processes resume rather than restart; the background
+trigger beats Android's killer, which memory polling often does not.
+*Rejected:* a plain timer - wakes an idle container for nothing and fires
+at arbitrary moments, often in the middle of file writes; a snapshot on
+every action - hundreds per second during a build.
 
 **E6. Changed pages found by hashing pages during the stop [9].**
 *Rejected:* soft-dirty bits - absent on the device; userfaultfd
@@ -283,11 +370,35 @@ write-protect - not offered on the device; write-protecting pages
 (mprotect + SIGSEGV) - visible in `maps`, breaks programs that use SIGSEGV
 themselves (JVMs, JITs), ~8 us per first write.
 
-**E7. A process whose writable files changed after the snapshot is
-restarted, not restored [9].** Restoring older memory against newer files
-corrupts databases. Restart is the crash case programs already handle; the
-user is told. *Rejected:* restoring everything; copying files on write
-after each snapshot - expensive for large files.
+**E7. The disk is never rolled back; a process resumes only if none of
+the files it wrote changed, with one exact exception for append-only files
+[9].** On Linux a process never forgets its own writes; a restored process
+whose files moved on would (a database is the dangerous case). Opens are
+trapped, so the set of files each process writes is known exactly. Changes
+made by other processes are allowed (on Linux the world can change at any
+time). Append-mode files written only by processes that all resume are
+truncated back to their snapshot size: that undoes exactly what will be
+redone, so loggers and shell history do not force restarts. Everything else
+restarts as after a crash. *Rejected:* the first version (restart on any
+change of an open file) - every daemon with a log file would restart; a
+"time machine" rolling the container's disk back with the memory - files
+already open keep writing past any redirection, so the snapshot would have
+to copy them whole (no copy-on-write files for apps on Android), and the
+user's saved work could vanish; classifying files by guesswork - not exact.
+
+**E10. Automatic wake lock while the container works [9].** Android lets
+the CPU sleep with the screen off even with a foreground service, which
+pauses builds and servers. The activity detector of E5 holds the lock only
+while there is work, so a forgotten lock cannot drain the battery overnight.
+*Rejected:* a manual lock button only (the Termux way) - easy to forget in
+either direction.
+
+**E11. No "sacrificial" raising of process kill priorities.** Android's
+low-memory killer chooses among processes the system registered, and the
+system rewrites their scores itself; an engine's children are not
+candidates. *Rejected:* raising `oom_score_adj` of the UI or idle sessions
+to protect the active one (proposed in an outside review) - it would not
+reach the killer's choice.
 
 **E8. Memory pressure from `ActivityManager.MemoryInfo` polling and
 `/proc/meminfo` [6].** `/proc/pressure/memory` is denied; on recent Android
@@ -318,6 +429,16 @@ it.
 
 **F4. Timing is not virtualized [execution-model 10].** No correct
 emulation exists; it is the one way a program can tell.
+
+**F5. Signal frames are built as the kernel would build them; every
+handler goes through a runtime trampoline [4.4].** A signal can arrive
+while a thread is inside the runtime (during a blocking syscall the engine
+performs). The handler must then see the program's registers and its own
+syscall address, run on the program's stack, and the syscall must restart
+or fail by the kernel's rules. glibc's thread cancellation depends on that
+address. Found while checking an outside review's proposal; it applies to
+the current design as well. *Rejected:* installing program handlers
+directly - they would see runtime frames and run on the runtime stack.
 
 --------------------------------------------------------------------------
 ## G. Android side and product
@@ -397,6 +518,64 @@ opens Ayana.
 ## H. Open
 
 - Whether the engine is written in C now or directly in Reca: waiting for
-  the author.
+  the author. An outside review recommended C now: the engine runs in the
+  most hostile environment (signal handlers, no heap, raw registers,
+  shared memory under SIGKILL), and debugging it together with a young
+  compiler would make every failure ambiguous; the conformance tests then
+  make a later rewrite safe.
 - Store-policy acceptance of `specialUse` for distribution through Google
   Play is unknown until submission; other stores have no such review.
+
+--------------------------------------------------------------------------
+## I. Proposed, waiting for measurements and the author's decision
+
+These change foundation decisions, so they are recorded here and not in
+the model until the data and the author's answer are in.
+
+**P1. Accelerator by patching syscall instructions in memory, instead of a
+rebuilt libc.** On arm64 every instruction is 4 bytes and a syscall is one
+fixed instruction (`svc #0`). When the runtime maps executable code from a
+file (the program, ld.so, every library, static binaries, Go binaries), it
+replaces each `svc #0` with a branch to a small per-site stub that calls
+the engine on the runtime stack and branches back. Patched code is cached
+as a file per library version and shared by all processes. Gains: no build
+infrastructure, no delay after a distribution updates its libc, works
+offline and for every distribution and every static binary, no LGPL
+obligations; every syscall in file-backed code reaches the engine for ~tens
+of nanoseconds instead of a 0.7 us trap, which also closes E4's remaining
+seam. Open points:
+- survey of the Debian 13 image (CI, `tools/svc-scan.py`): of 655 aarch64
+  ELF files only 4 contain `svc #0` in code sections (libc 411 sites, ld.so
+  52, the static `ldconfig` 122, `sqv` 1), so patching is essentially libc
+  and ld.so. Six `svc`-like words exist in executable segments outside code
+  sections (read-only data sharing the segment, in libstdc++, libapt-pkg,
+  sqv): sites must be taken from code sections (section headers are present
+  in every file), never from whole segments, or data would be corrupted.
+  Sites without a visible syscall-number load just before them were checked
+  on a host's libc: real code, the number is set further back;
+- stubs must lie within branch range (128 MB) of their sites: placed next
+  to each library mapping, which the runtime maps itself;
+- the branch must not clobber registers (a plain branch, not a call);
+- the original bytes are what debuggers and `/proc/<pid>/mem` readers are
+  shown; a program reading its own code with ordinary loads would see the
+  patch (a remaining seam, rare: self-checking code);
+- consequence: the libc's own mutex code is no longer changed, so D2 (PI
+  futexes for robust mutexes) no longer holds; see P2.
+The author raised the inconsistency of the rebuilt-libc approach ("why can
+one part update while the other does not, if they must go together"); P1
+removes it.
+
+**P2. The engine as a permanent ptrace tracer of its processes.** B1
+rejected a permanent tracer because every trap was a signal (~24 us each
+under a tracer). With P1, traps become rare (only code generated at run
+time), and the remaining costs are per real signal (~19 us instead of ~1 us,
+host) and per fork+exit (~73 us more, host; a process start already costs
+~1.5 ms). Gains: an exit stop for every death, including SIGKILL from
+outside (verified on device: memory still readable), so robust mutexes,
+`SEM_UNDO` and all other death cleanup become exact for every program; it
+replaces four separate mechanisms of 3.6 (default-death handlers, reserved
+kill signal, parent-death emulation, the remaining robust-mutex seam); the
+snapshot freeze needs no attaching; the engine becomes the single real
+tracer behind virtual ptrace, which also lets a debugger attach to any
+process of the container. Device measurements of these costs are in probe
+I.
