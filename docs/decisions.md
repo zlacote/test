@@ -448,10 +448,13 @@ existing shell is Kotlin and Compose. The test app is Java only because it
 is a throwaway harness compiled against stubs. *Rejected:* putting logic in
 the bridge that the runtime can do natively.
 
-**G2. Runtime shell in C; engine behind a C ABI so it can be written in
-Reca [2.1, 5].** The engine is the large logical part and the natural
-first use of Reca's core; the shell must be tiny and run before anything
-else, so it stays C.
+**G2. Runtime shell in C; engine written in C first, behind a C ABI so it
+can be rewritten in Reca later [2.1, 5].** Decided by the author: C first.
+The engine runs in the most hostile environment (signal handlers, no heap,
+raw registers, shared memory under SIGKILL); debugging it together with a
+young compiler would make every failure ambiguous. The conformance tests
+against real Linux then make the rewrite in Reca safe. The shell must be
+tiny and run before anything else, so it stays C in any case.
 
 **G3. Images downloaded from an OCI registry on first start; Debian stable
 by default [7].** Debian was suggested in an outside review and agreed; the
@@ -517,12 +520,6 @@ opens Ayana.
 --------------------------------------------------------------------------
 ## H. Open
 
-- Whether the engine is written in C now or directly in Reca: waiting for
-  the author. An outside review recommended C now: the engine runs in the
-  most hostile environment (signal handlers, no heap, raw registers,
-  shared memory under SIGKILL), and debugging it together with a young
-  compiler would make every failure ambiguous; the conformance tests then
-  make a later rewrite safe.
 - Store-policy acceptance of `specialUse` for distribution through Google
   Play is unknown until submission; other stores have no such review.
 
@@ -565,17 +562,24 @@ The author raised the inconsistency of the rebuilt-libc approach ("why can
 one part update while the other does not, if they must go together"); P1
 removes it.
 
-**P2. The engine as a permanent ptrace tracer of its processes.** B1
-rejected a permanent tracer because every trap was a signal (~24 us each
-under a tracer). With P1, traps become rare (only code generated at run
-time), and the remaining costs are per real signal (~19 us instead of ~1 us,
-host) and per fork+exit (~73 us more, host; a process start already costs
-~1.5 ms). Gains: an exit stop for every death, including SIGKILL from
-outside (verified on device: memory still readable), so robust mutexes,
-`SEM_UNDO` and all other death cleanup become exact for every program; it
-replaces four separate mechanisms of 3.6 (default-death handlers, reserved
-kill signal, parent-death emulation, the remaining robust-mutex seam); the
-snapshot freeze needs no attaching; the engine becomes the single real
-tracer behind virtual ptrace, which also lets a debugger attach to any
-process of the container. Device measurements of these costs are in probe
-I.
+**P2. The engine traces the processes that need death cleanup, and only
+them.** Death cleanup matters only for state shared between processes:
+robust mutexes live in shared writable memory, and SysV semaphores with
+undo, shared memory attachments and message queue notifications are all
+emulated by Ayana. A process acquires such state only through calls the
+engine sees (with P1 cheaply): mapping writable memory shared with other
+processes, `semop` with undo, `shmat`, `mq_notify`. At that moment the
+engine attaches to it as a ptrace tracer (children inherit tracing). For a
+traced process every death, including SIGKILL from outside, gives the
+engine an exit stop with memory still readable (verified on the device), so
+its cleanup is exactly the kernel's. A process without such state needs no
+cleanup, so it is never traced and pays nothing. This replaces all four
+mechanisms of 3.6 (default-death handlers, reserved kill signal,
+parent-death emulation, remaining robust-mutex seam) and does not depend on
+D2.
+Measured on the device: under a tracer a caught signal costs ~49 us instead
+of ~9 us and a fork+exit+wait ~1.67 ms instead of ~1.50 ms; these costs
+apply only to traced processes and only per signal and per process start,
+never per ordinary syscall or computation. *Rejected:* tracing every
+process (first version of this proposal) - every process start would pay
+~11% for a cleanup most processes never need.

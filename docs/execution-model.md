@@ -470,7 +470,9 @@ token never appears in them (4.5).
   handled so the program gets Linux behaviour and the runtime keeps its
   descriptors.
 - **Fixed runtime address**: the runtime binary is linked at a fixed address
-  (64-bit: 0x7f00000000; 32-bit: chosen from the 32-bit layout probe). This
+  (64-bit: 0x7f00000000; 32-bit: 0xe0000000, inside the top-down mapping
+  area and far from the program and its heap, which start near the bottom;
+  both verified free on the device). This
   is what makes the gate's address the same in every process and after
   every exec: the kernel itself maps the runtime there when executing it,
   before any of the runtime's code runs, and the inherited filter already
@@ -684,10 +686,11 @@ last save.
   running in the program makes `poll`, `select`, `epoll_wait`, `nanosleep`
   and others return EINTR, which the program would see.
 - **Exactness of a stop**: a ptrace stop runs no program code, and most
-  sleeping syscalls continue transparently afterwards (verified on a host:
-  `nanosleep`, `poll`). Some do not: `epoll_wait` returns EINTR and
-  `select` extends its timeout by the length of the stop (host
-  measurement; Linux documents the same for stop signals). Therefore
+  sleeping syscalls continue transparently afterwards (`nanosleep`,
+  verified on the device). Some do not: `epoll_wait` returns EINTR, and
+  `poll` and `select` extend their timeouts by the length of the stop
+  (device; on the host `poll` was exact, so this also differs by kernel;
+  Linux documents the same for stop signals). Therefore
   **blocking waits are carried out by the engine**: `epoll_wait`/`pwait`,
   `select`/`pselect`, `ppoll`, `poll` with a non-zero timeout, `nanosleep`,
   `clock_nanosleep`, futex waits, `sigtimedwait`. The engine knows their
@@ -868,14 +871,15 @@ the container's control or has no emulation that would be correct.
 | ICMP datagram socket | allowed; raw: denied |
 | Debian 13 with the prototype | bash, perl, python3 (threads), git over HTTPS, apt update, apt install of 52 packages, dpkg reinstall, ldconfig (static) |
 
-Verified on a host, device probe pending (probe I in the test app): user
-xattrs refused on FIFOs and socket files; atomic name exchange into a link;
-freezing all threads of a grandchild with ptrace (seize, interrupt,
-detach), after which `nanosleep` and `poll` continue exactly, `epoll_wait`
-returns EINTR and `select` overruns by the stop's length; a permanent tracer
-costs ~19 us per caught signal (instead of ~1 us) and ~73 us per
-fork+exit; `pidfd_getfd` works; a fixed-address executable at 0x7f00000000
-runs.
+Second review, verified on the device: user xattrs refused on FIFOs and
+socket files; atomic name exchange into a link works; all threads of a
+grandchild can be seized, interrupted and detached (no Yama restriction
+present), after which `nanosleep` continues exactly, `epoll_wait` returns
+EINTR, `poll` and `select` overrun by the stop's length; under a tracer a
+caught signal costs ~49 us instead of ~9 us and fork+exit+wait ~1.67 ms
+instead of ~1.50 ms; `pidfd_getfd` works; an executable linked at
+0x7f00000000 ran 20 of 20 times; in a 32-bit process every candidate fixed
+address is free (stack near 0xffb0..., mappings below 0xf780...).
 
 Measured for snapshots and engines: page hashing 15.6 GB/s (~6 ms per
 100 MB); an idle engine process ~3 MB private, ~4 MB proportional memory.
