@@ -9,4 +9,6 @@ public class Context {
   public <T> T getSystemService(Class<T> c) { return null; }
   public Object getSystemService(String name) { return null; }
   public ComponentName startService(Intent i) { return null; }
+  public ComponentName startForegroundService(Intent i) { return null; }
+  public static final String NOTIFICATION_SERVICE = "notification";
 }

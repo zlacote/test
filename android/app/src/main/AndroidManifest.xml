@@ -2,6 +2,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application android:label="Ayana Test">
         <activity
             android:name=".MainActivity"
@@ -15,5 +17,77 @@
             android:name=".EngineProbeService"
             android:exported="false"
             android:process=":engine" />
+        <service
+            android:name=".EngineSlotService$Slot0"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":engine0">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Terminal sessions running user programs" />
+        </service>
+        <service
+            android:name=".EngineSlotService$Slot1"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":engine1">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Terminal sessions running user programs" />
+        </service>
+        <service
+            android:name=".EngineSlotService$Slot2"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":engine2">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Terminal sessions running user programs" />
+        </service>
+        <service
+            android:name=".EngineSlotService$Slot3"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":engine3">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Terminal sessions running user programs" />
+        </service>
+        <service
+            android:name=".EngineSlotService$Slot4"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":engine4">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Terminal sessions running user programs" />
+        </service>
+        <service
+            android:name=".EngineSlotService$Slot5"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":engine5">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Terminal sessions running user programs" />
+        </service>
+        <service
+            android:name=".EngineSlotService$Slot6"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":engine6">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Terminal sessions running user programs" />
+        </service>
+        <service
+            android:name=".EngineSlotService$Slot7"
+            android:exported="false"
+            android:foregroundServiceType="specialUse"
+            android:process=":engine7">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Terminal sessions running user programs" />
+        </service>
     </application>
 </manifest>

@@ -86,6 +86,40 @@ public class MainActivity extends Activity {
         });
     }
 
+    private String engineSlots() throws InterruptedException {
+        int n = 8;
+        for (int k = 0; k < n; k++) {
+            //noinspection ResultOfMethodCallIgnored
+            new File(getFilesDir(), "engine-slot-" + k + ".txt").delete();
+        }
+        StringBuilder sb = new StringBuilder("engine slots started together:");
+        for (int k = 0; k < n; k++) {
+            try {
+                startForegroundService(new Intent(this, Class.forName("dev.ayana.test.EngineSlotService$Slot" + k)));
+            } catch (ClassNotFoundException | RuntimeException e) {
+                sb.append("\n  start ").append(k).append(": ").append(e);
+            }
+        }
+        for (int i = 0; i < 80; i++) {
+            boolean all = true;
+            for (int k = 0; k < n; k++) all &= new File(getFilesDir(), "engine-slot-" + k + ".txt").exists();
+            if (all) break;
+            Thread.sleep(100);
+        }
+        Thread.sleep(200);
+        for (int k = 0; k < n; k++) {
+            File f = new File(getFilesDir(), "engine-slot-" + k + ".txt");
+            String line;
+            try {
+                line = readText(f);
+            } catch (IOException e) {
+                line = "slot " + k + ": no report";
+            }
+            sb.append("\n  ").append(line);
+        }
+        return sb.toString();
+    }
+
     private String engineCost() throws InterruptedException {
         File f = new File(getFilesDir(), "engine-mem.txt");
         //noinspection ResultOfMethodCallIgnored
@@ -144,6 +178,7 @@ public class MainActivity extends Activity {
             append("memory: available " + (mi.availMem >> 20) + " MB, low-memory threshold "
                     + (mi.threshold >> 20) + " MB, low now " + mi.lowMemory + ", total " + (mi.totalMem >> 20) + " MB");
             append(engineCost());
+            append(engineSlots());
             File script = new File(getFilesDir(), "apptest.sh");
             try (InputStream in = getAssets().open("apptest.sh"); OutputStream out = new FileOutputStream(script)) {
                 copy(in, out, -1);

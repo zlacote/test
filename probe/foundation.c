@@ -21,6 +21,10 @@
  *   J. learned patching and the keeper: replacing a page of file-backed
  *      code by a patched anonymous copy; ptrace of a process that belongs
  *      to another Android process of the app (not a descendant).
+ *   K. third review: replacing a code page while another thread runs it,
+ *      a filter added to all threads at once (TSYNC), sleeping reads under
+ *      a ptrace freeze, mode-0000 directories as mount tripwires, a free
+ *      pocket below a fixed-address executable.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -1033,6 +1037,188 @@ static int j_keeper(void) {
   return w == t ? 0 : WRONG;
 }
 
+/* ---------------- K. third review ---------------- */
+static void *g_kpage;
+static volatile int g_kstop;
+static volatile long g_kcalls, g_kseen42;
+static void *k_runner(void *a) {
+  (void)a;
+  while (!g_kstop) {
+    int v = ((int (*)(void))g_kpage)();
+    g_kcalls++;
+    if (v == 42) g_kseen42++;
+  }
+  return 0;
+}
+static int k_page_swap(void) {
+  /* A page is prepared elsewhere, made executable there, and moved over the
+   * live code page in one call while another thread keeps executing it. */
+  pid_t c = fork();
+  if (c == 0) {
+#if defined(__aarch64__)
+    const uint32_t r1[] = {0x52800020, 0xd65f03c0}, r42[] = {0x52800540, 0xd65f03c0};
+#else
+    const unsigned char r1[] = {0xb8, 1, 0, 0, 0, 0xc3}, r42[] = {0xb8, 42, 0, 0, 0, 0xc3};
+#endif
+    g_kpage = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    memcpy(g_kpage, r1, sizeof r1);
+    __builtin___clear_cache((char *)g_kpage, (char *)g_kpage + 4096);
+    mprotect(g_kpage, 4096, PROT_READ | PROT_EXEC);
+    pthread_t t;
+    pthread_create(&t, 0, k_runner, 0);
+    long fails = 0;
+    for (int i = 0; i < 2000; i++) {
+      void *n = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (i & 1) memcpy(n, r1, sizeof r1); else memcpy(n, r42, sizeof r42);
+      __builtin___clear_cache((char *)n, (char *)n + 4096);
+      mprotect(n, 4096, PROT_READ | PROT_EXEC);
+      if (mremap(n, 4096, 4096, MREMAP_MAYMOVE | MREMAP_FIXED, g_kpage) != g_kpage) fails++;
+    }
+    g_kstop = 1;
+    pthread_join(t, 0);
+    printf("    2000 swaps of a live code page: %ld failed; other thread made %ld calls, %ld saw the patch\n", fails,
+           g_kcalls, g_kseen42);
+    fflush(stdout);
+    _exit(fails == 0 && g_kseen42 > 0 ? 0 : 3);
+  }
+  int st;
+  waitpid(c, &st, 0);
+  if (WIFSIGNALED(st)) printf("    the running thread crashed: signal %d\n", WTERMSIG(st));
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : WRONG;
+}
+static volatile long g_ktsync_other = -1;
+static void *k_tsync_other(void *a) {
+  (void)a;
+  usleep(200000);
+  g_ktsync_other = syscall(__NR_getppid) < 0 ? errno : 0;
+  return 0;
+}
+static int k_tsync(void) {
+  pid_t c = fork();
+  if (c == 0) {
+    pthread_t t;
+    pthread_create(&t, 0, k_tsync_other, 0);
+    struct sock_filter f[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 77),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog p = {4, f};
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    long r = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 1 /* TSYNC */, &p);
+    pthread_join(t, 0);
+    printf("    add filter to all threads: %s; the other thread's call then got errno %ld (77 = filtered)\n",
+           r ? strerror(errno) : "ok", g_ktsync_other);
+    fflush(stdout);
+    _exit(r == 0 && g_ktsync_other == 77 ? 0 : 3);
+  }
+  int st;
+  waitpid(c, &st, 0);
+  return WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : WRONG;
+}
+struct kread { int kind; long rc; int err; long ms; };
+static int g_krep[2], g_kfd[3][2];
+static void *k_reader(void *a) {
+  struct kread r = {(int)(long)a, 0, 0, 0};
+  char b[8];
+  long t = now_ns();
+  r.rc = read(g_kfd[r.kind][0], b, sizeof b);
+  r.err = r.rc < 0 ? errno : 0;
+  r.ms = (now_ns() - t) / 1000000;
+  if (write(g_krep[1], &r, sizeof r) != sizeof r) {}
+  return 0;
+}
+static int k_freeze_reads(void) {
+  if (pipe(g_krep) || pipe(g_kfd[0]) || socketpair(AF_UNIX, SOCK_STREAM, 0, g_kfd[1]) ||
+      socketpair(AF_UNIX, SOCK_STREAM, 0, g_kfd[2]))
+    return errno;
+  struct timeval tv = {1, 500000};
+  setsockopt(g_kfd[2][0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  pid_t g = fork();
+  if (g == 0) {
+    pthread_t t[3];
+    for (long k = 0; k < 3; k++) pthread_create(&t[k], 0, k_reader, (void *)k);
+    usleep(1200000);
+    if (write(g_kfd[0][1], "x", 1) != 1 || write(g_kfd[1][1], "x", 1) != 1) {}
+    for (int k = 0; k < 3; k++) pthread_join(t[k], 0);
+    _exit(0);
+  }
+  usleep(300000);
+  char td[64];
+  snprintf(td, sizeof td, "/proc/%d/task", g);
+  DIR *d = opendir(td);
+  if (!d) return errno;
+  pid_t tids[8];
+  int n = 0;
+  struct dirent *e;
+  while ((e = readdir(d)) && n < 8) if (e->d_name[0] != '.') tids[n++] = atoi(e->d_name);
+  closedir(d);
+  for (int i = 0; i < n; i++) if (!ptrace(PTRACE_SEIZE, tids[i], 0, 0)) ptrace(PTRACE_INTERRUPT, tids[i], 0, 0);
+  for (int i = 0; i < n; i++) { int st; waitpid(tids[i], &st, __WALL); }
+  usleep(400000);
+  for (int i = 0; i < n; i++) ptrace(PTRACE_DETACH, tids[i], 0, 0);
+  const char *nm[] = {"pipe read (data at 1200 ms)", "socket read (data at 1200 ms)", "socket read, 1500 ms timeout"};
+  for (int k = 0; k < 3; k++) {
+    struct kread r;
+    struct pollfd pf = {g_krep[0], POLLIN, 0};
+    if (poll(&pf, 1, 4000) <= 0 || read(g_krep[0], &r, sizeof r) != sizeof r) break;
+    printf("    %-30s returned %ld %s after %ld ms\n", nm[r.kind], r.rc, r.err ? strerror(r.err) : "", r.ms);
+  }
+  waitpid(g, 0, 0);
+  return 0;
+}
+static int k_tripwire(void) {
+  char root[1300], p[1400];
+  snprintf(root, sizeof root, "%s/k-root", dir);
+  snprintf(p, sizeof p, "%s/proc", root);
+  chmod(p, 0700);
+  rmdir(p);
+  snprintf(p, sizeof p, "%s/etc/mtab", root);
+  unlink(p);
+  snprintf(p, sizeof p, "%s/etc", root);
+  rmdir(p);
+  rmdir(root);
+  if (mkdir(root, 0700)) return errno;
+  snprintf(p, sizeof p, "%s/etc", root);
+  mkdir(p, 0755);
+  snprintf(p, sizeof p, "%s/etc/mtab", root);
+  if (symlink("/proc/self/mounts", p)) return errno;
+  snprintf(p, sizeof p, "%s/proc", root);
+  if (mkdir(p, 0) || chmod(p, 0)) return errno;
+  int rfd = open(root, O_PATH | O_DIRECTORY);
+  struct how h = {O_RDONLY, 0, IN_ROOT};
+  int a = (int)syscall(437 /* openat2 */, rfd, "/etc/mtab", &h, sizeof h);
+  int ea = a < 0 ? errno : 0;
+  int b = (int)syscall(437, rfd, "/proc/self/status", &h, sizeof h);
+  int eb = b < 0 ? errno : 0;
+  int efd = openat(rfd, "etc", O_PATH | O_DIRECTORY);
+  int c = (int)syscall(437, efd, "../proc/x", &h, sizeof h);
+  int ec = c < 0 ? errno : 0;
+  struct stat stb;
+  int ls = fstatat(rfd, "proc", &stb, AT_SYMLINK_NOFOLLOW);
+  printf("    through a symlink into it: %s; absolute path into it: %s; relative path into it: %s; "
+         "stat of the directory itself: %s (mode %o)\n",
+         ea ? strerror(ea) : "opened", eb ? strerror(eb) : "opened", ec ? strerror(ec) : "opened",
+         ls ? strerror(errno) : "ok", ls ? 0 : (unsigned)(stb.st_mode & 07777));
+  snprintf(p, sizeof p, "%s/proc", root);
+  chmod(p, 0700);
+  return ea == EACCES && eb == EACCES && ec == EACCES ? 0 : WRONG;
+}
+static int k_low_pocket(void) {
+  char b[32] = {0};
+  int f = open("/proc/sys/vm/mmap_min_addr", O_RDONLY);
+  if (f >= 0) { if (read(f, b, sizeof b - 1) < 0) b[0] = 0; close(f); }
+  printf("    mmap_min_addr: %s", f < 0 ? "unreadable\n" : b);
+  uintptr_t cand[] = {0x100000, 0x200000, 0x300000, 0x3f0000};
+  for (unsigned i = 0; i < 4; i++) {
+    void *r = mmap((void *)cand[i], 0x10000, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    printf("    64 KB fixed at %#lx: %s\n", (unsigned long)cand[i], r == (void *)cand[i] ? "ok" : strerror(errno));
+    if (r != MAP_FAILED) munmap(r, 0x10000);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -1106,5 +1292,12 @@ int main(int argc, char **argv) {
   printf("\n-- J. learned patching, keeper --\n");
   guarded("patch a page of file-backed code", j_patch_page);
   guarded("ptrace a non-descendant (keeper)", j_keeper);
+
+  printf("\n-- K. third review --\n");
+  guarded("swap a live code page", k_page_swap);
+  guarded("filter added to all threads", k_tsync);
+  guarded("sleeping reads under a freeze", k_freeze_reads);
+  guarded("mode-0000 tripwire directory", k_tripwire);
+  guarded("pocket below a low executable", k_low_pocket);
   return 0;
 }
