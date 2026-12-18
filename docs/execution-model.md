@@ -118,6 +118,17 @@ and are shared by all processes of a container.
   across fork and exec. setuid/setgid/setgroups change them virtually.
 - exec honours virtual setuid/setgid bits (sudo, su, passwd work as on
   Linux).
+- Permission checks are emulated for non-root virtual users, because the
+  real kernel sees one owner (the app) for every file and would allow
+  everything. Checked: the object and its parent directory for every
+  operation (open modes, create, unlink, rename, chmod, chown, exec, access);
+  search permission along the path only for directories whose mode is
+  restrictive, which are kept in a small container-wide table (no walk of
+  every component). Root bypasses checks, as on Linux, and pays nothing.
+  This protects against accidents (principle 3), not against hostile code.
+- Files reached through `passthrough` rows (shared storage) appear owned by
+  the default user, so the user's own photos and downloads are editable
+  without sudo.
 - Per-file virtual metadata (owner, group, mode bits including setuid,
   device numbers) in xattr `user.ayana.*` on the file itself. Image
   extraction writes it from the tar headers. Absent xattr
@@ -138,6 +149,19 @@ and are shared by all processes of a container.
 ### 3.4 Emulation of what the kernel lacks
 | Missing | Emulation |
 |---|---|
+| `chroot` (killed by platform) | per-process root: the in-root base of the process changes; nothing else needed |
+| robust futex list (`set_robust_list`, killed) | recorded per thread; on thread exit and on trapped exit the runtime walks the list and marks owner-died + wakes waiters. Gap: a process killed by SIGKILL cannot run this; a waiter on a robust mutex held by it is woken only by its own timeout |
+| `rseq` (killed) | ENOSYS: pure optimisation, glibc runs without it |
+| uid/gid changes (setuid family, setgroups: killed or EPERM) | virtual credentials (3.2) |
+| SysV IPC, POSIX message queues (killed) | files + shared futexes (3.3) |
+| `accept` (killed) | `accept4` with flags 0 |
+| `sethostname`, `setdomainname`, `clock_settime`, `settimeofday`, `adjtimex` (killed) | virtual UTS and virtual clock offset |
+| `mount`, `umount2`, new mount API (killed) | mount table rows |
+| `syslog` (dmesg) | generated, Ayana's own log |
+| kernel modules, kexec, swap, reboot, acct, quotas (killed) | virtual success, no effect |
+| `io_uring_*` (killed) | ENOSYS: libraries fall back to ordinary I/O |
+| `futex_waitv` (killed) | emulated over ordinary futexes |
+| memory policy (`mbind` family), `kcmp`, fanotify, keyrings, `memfd_secret` (killed) | ENOSYS or neutral success, per the syscall table |
 | Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented to programs as a regular file with the right link count (stat, lstat, readlink, readdir `d_type`); the store is hidden from directory listings |
 | Syscalls the platform kills (SIGSYS) | `ENOSYS` where the program has a fallback (set_robust_list, rseq); otherwise emulated |
 | `clone3` | answered `ENOSYS` (glibc falls back to `clone`); avoids `CLONE_CLEAR_SIGHAND` dropping the runtime |
@@ -149,6 +173,10 @@ and are shared by all processes of a container.
 
 --------------------------------------------------------------------------
 ## 4. The mechanism (how)
+
+### 4.0 Page size
+The page size is read at start (`AT_PAGESZ`); 4 KB and 16 KB devices are
+both supported. Debian arm64 binaries are aligned for 64 KB and map on both.
 
 ### 4.1 Start without exec
 Files in app data cannot be executed (`execute_no_trans`), but they can be
@@ -165,8 +193,15 @@ ELF interpreter (`ld.so`) or a static ELF into memory and jumps to it.
 - The runtime's own syscalls go through one **gate** at a fixed address that
   the filter allows.
 - The filter covers every architecture the CPU runs: aarch64 and, because
-  32-bit programs run on this device (verified), arm (compat syscall table).
-  Nothing passes untranslated.
+  32-bit programs run on this device (verified), arm. Nothing passes
+  untranslated. A 32-bit program lives in a 32-bit process, so the runtime
+  exists twice: a 64-bit and a 32-bit build (both in the APK), sharing the
+  engine source and differing in the syscall table. The filter, inherited
+  across exec between the two, knows both gate addresses and both tables.
+- A program that installs its own seccomp filter (browser sandboxes,
+  minijail) has the filter patched before installation: a first rule lets
+  the runtime gate through. Otherwise the program's filter could kill the
+  runtime's own emulation work.
 
 ### 4.3 The SIGSYS handler
 - Registered with `SA_ONSTACK`: the kernel frame goes to the thread's
@@ -187,6 +222,8 @@ untagged SIGSYS always belongs to the program.
 ### 4.5 Continuity (the runtime stays in every process)
 - SIGSYS is never really blocked or replaced; the program's view is virtual.
 - `clone3` -> ENOSYS (see 3.4).
+- `execve` of `/proc/self/exe` means "the current program" (from the
+  record), not the runtime binary.
 - Every `execve` goes through the runtime, whatever the target (glibc,
   static, bionic `/system/bin/*`, 32-bit): the runtime re-executes itself
   with the target and one state token (container, credentials, generation,
@@ -255,7 +292,9 @@ What a distribution needs beyond the image, as data:
 - service start policy (`policy-rc.d` returning 101) until `systemctl`
   compatibility exists;
 - environment defaults (PATH, LANG, TERM, `DEBIAN_FRONTEND` for
-  non-interactive runs);
+  non-interactive runs); the Android environment is never passed through;
+- `/etc/localtime` as a `generated` row following the Android time zone;
+- the default user: a normal user with sudo (see 7);
 - the apt hook for the storage check (6).
 
 --------------------------------------------------------------------------
@@ -293,7 +332,15 @@ What a distribution needs beyond the image, as data:
 - The platform's blocked-syscall list differs per device; it is measured on
   first start (~1 s) and again whenever the Android build fingerprint
   changes.
-- Default user in a container: root, as in Docker.
+- Default user in a container: a normal user (uid 1000) with sudo, as on a
+  desktop Linux; root is one `sudo -i` away. sudo asks no password by
+  default (the Android sandbox is the real boundary); a password can be set.
+- A server listening on the network inside Ayana is reachable by other apps
+  on the phone through localhost, as for any Android app. Ayana shows the
+  user which ports are open.
+- Android can still kill the whole app under memory pressure, even with a
+  foreground service. Running programs are lost; files are not. This is the
+  one limit Ayana does not control.
 - glibc is LGPL: the patched glibc's source is published with the project.
 
 --------------------------------------------------------------------------
@@ -325,6 +372,11 @@ What a distribution needs beyond the image, as data:
 Costs: plain syscall 0.22 us, trapped 0.82 us; getxattr 2.0 us; stat
 1.4 us; process start through the runtime ~1.5 ms.
 
+Known visible seams (work, but show the real layer; full fix is expensive):
+- `strace` and `gdb` inside Ayana work, but show real paths and the
+  runtime's own frames and syscalls. A virtual view would need emulation of
+  ptrace itself.
+
 --------------------------------------------------------------------------
 ## 8a. Diagnostics and testing
 
@@ -348,6 +400,7 @@ Costs: plain syscall 0.22 us, trapped 0.82 us; getxattr 2.0 us; stat
 4. Hard link store, generated `/proc`, `/dev/shm` and SysV, network view.
 5. 32-bit (arm) syscall table.
 6. Bridge in the Kotlin shell; image download; storage checks; onboarding.
-7. glibc accelerator.
+7. glibc accelerator. Its version must never be older than the image's
+   glibc; it is rebuilt automatically when the image's libc6 is upgraded.
 8. `systemctl` compatibility; later full systemd emulation.
 9. Graphics.
