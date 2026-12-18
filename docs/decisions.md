@@ -342,14 +342,19 @@ checking the mount table on every path - still misses symlink routes.
 protocol) [3.1].** Eight kinds had duplicates: root filesystem and tmpfs
 are the same thing (a directory resolved in-root), and image, FUSE and
 storage-framework mounts are all "a filesystem served by another process".
-The engine runs without heap in signal handlers (5), so it cannot be an
-ext4 or squashfs driver, and two processes driving one image would corrupt
-it; a separate FUSE server has memory and a single owner. Overlay also
-needs unbounded memory (merging directory listings) and moves to a FUSE
-server (as rootless podman already does). Proposed in an outside review;
-overlay's move is an addition here. *Rejected:* drivers inside the runtime -
-conflicts with 5; one-off protocols per kind - FUSE already exists and
-programs inside the container speak it.
+Why a separate process: a filesystem whose structures many processes
+change (an image's block maps and journal, an overlay's copy-up of a file
+that two processes open for writing at once) needs one owner, which on
+Linux is the kernel; a driver inside every program's process would give
+each its own view, and two would corrupt the image or lose a write. The
+first version of this entry gave "the engine has no heap" as the reason;
+the author questioned that constraint, rightly (G15). Proposed in an
+outside review; moving overlay too is an addition here. *Rejected:*
+drivers inside the runtime - no single owner; filesystem metadata kept in
+shared crash-safe cells for all processes - that would be writing a
+journaling filesystem's concurrency inside every process; one-off
+protocols per kind - FUSE already exists and programs inside the container
+speak it.
 
 **C11. Time offset through a runtime vDSO, only when the offset is not
 zero [3.4].** The vDSO reads the clock without a syscall, so trapping alone
@@ -664,6 +669,23 @@ afterwards [7, 9].** Android stops all app processes on update and gives
 the app no notice beforehand (store auto-updates included). *Rejected:*
 "snapshot just before the update" and "warn before updating" - impossible
 without notice (an earlier version of the design claimed both).
+
+**G15. The engine has its own allocator; asynchronous signals are
+deferred while it works [5, 4.4].** "No heap" was an early rule, taken
+over without proof. Its real basis was the fear that the engine could be
+interrupted and re-entered at any point. That fear is unfounded for traps
+(a trap comes only from a program syscall; the runtime's own syscalls go
+through the gate and never trap) and can be removed for asynchronous
+signals by deferring them to the moment the runtime hands control back
+(microseconds later, like any kernel work), with blocking syscalls as the
+only interruption points, where the engine holds no lock. Then a normal
+allocator is safe: per-thread arenas, plus a locked process-wide arena that
+holds only caches, dropped by a forked child if a vanished thread held its
+lock. The author challenged the constraint ("why does it work without a
+heap?"). *Rejected:* keeping "no heap" - every variable-size structure
+(directory merging, generated files, path buffers) would need a fixed
+upper bound or a workaround; using the program's malloc - not safe in a
+signal context and may be mid-operation.
 
 **G12. Snapshot format is versioned; neither the runtime range nor patched
 code is saved as memory [5, 9].** A snapshot taken before an app update is

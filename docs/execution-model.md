@@ -203,16 +203,20 @@ of backend:
   nodes, `/storage`, `/system`, `/apex`, `/vendor`), with per-row behaviour
   flags (below for shared storage).
 - `generated`: content produced by the runtime (`/proc` views, `/sys` views,
-  cgroup files, `/etc/resolv.conf` from the bridge, `/etc/localtime`),
-  built in bounded arenas.
+  cgroup files, `/etc/resolv.conf` from the bridge, `/etc/localtime`).
+  Nothing is owned there: each reader gets content computed from the
+  current state.
 - `external`: a filesystem served by another process over the FUSE
   protocol. Ayana emulates `/dev/fuse`, so a FUSE server inside the
   container works as on Linux; the same protocol serves image mounts
-  (ext4, squashfs, loop devices) and overlays through FUSE servers shipped
-  with Ayana and run as separate processes (an ext4 or squashfs driver
-  needs heap, caches and a single owner, which the in-process runtime
-  cannot have), and folders reached through Android's storage access
-  framework, served by the bridge.
+  (ext4, squashfs, loop devices) and overlays through FUSE servers run as
+  separate processes, and folders reached through Android's storage access
+  framework, served by the bridge. The reason is ownership, not memory: a
+  filesystem whose structures many processes change (an image's block
+  maps and journal, an overlay's copy-up decisions) needs exactly one
+  owner, as the kernel is on Linux. A driver inside every program's
+  process would give each process its own private view of the same image,
+  and two of them would corrupt it.
 
 Shared storage (`/sdcard`) is a FUSE filesystem on Android: no xattrs, no
 symlinks, no real permissions, case-insensitive names. Its `passthrough`
@@ -483,6 +487,14 @@ token never appears in them (4.5).
   restart class). Without this, glibc's thread cancellation (which checks
   that the interrupted address lies in its own syscall code) would miss
   cancellations, and handlers would see the runtime.
+- **Asynchronous signals arriving while the runtime works are deferred.**
+  If a signal (a timer, Ctrl-C, another thread's `kill`) arrives while a
+  thread executes runtime code outside a blocking syscall, the trampoline
+  only records it and returns; the runtime delivers it, as the kernel
+  would, at the moment it hands control back to the program. Runtime work
+  outside blocking syscalls is short, so delivery is delayed by
+  microseconds, as with any kernel work. Blocking syscalls performed for
+  the program are interrupted at once, as the kernel would interrupt them.
 - **The runtime is left completely before a program handler runs.** A
   handler may never return: bash, python, perl and glibc's thread
   cancellation jump out of handlers (`siglongjmp`, unwinding). So the
@@ -737,12 +749,32 @@ through stubs that the runtime generates itself), so it carries no
 compatibility promise. What must stay readable across app versions is the
 snapshot format (9).
 
-Constraints on the engine:
-- callable from a signal handler: async-signal-safe, reentrant, any thread;
-- no heap allocation; memory only from preallocated arenas;
-- bounded stack (runs on the runtime stack);
-- kernel access only through the gate function it is given;
-- behaviour defined by tables (syscall descriptions, mount table, profile).
+Constraints on the engine, and why:
+- **No libc and no program memory.** The engine runs inside the program's
+  process, possibly while the program is in the middle of its own `malloc`
+  or holds its own locks; using them would deadlock or corrupt them.
+- **Its own allocator, which is safe because nothing re-enters it.** A trap
+  happens only when the program makes a syscall, and the runtime's own
+  syscalls go through the gate and never trap, so no trap can arrive while
+  the engine is working. Asynchronous signals that arrive while the engine
+  is working are deferred (4.4) and delivered when it leaves. So the engine
+  can allocate freely: per-thread arenas for per-call work, a
+  process-wide arena behind a lock for caches. After `fork` the child
+  keeps only the forking thread's arena; a process-wide arena whose lock a
+  vanished thread held is dropped as a whole (it holds only caches, which
+  are rebuilt). Earlier versions of this design forbade any heap; that rule
+  came from assuming the engine could be interrupted and re-entered at any
+  point, which the deferral rule removes.
+- **Never hold a lock across a blocking syscall.** Blocking syscalls are the
+  only points where the engine can be interrupted by a program signal
+  (4.4); holding nothing there makes leaving the runtime at that point
+  always safe.
+- **State shared between processes stays in fixed cells** (4.5), not in an
+  allocator: that is required by crash safety across processes, not by
+  memory management.
+- Runs on the runtime stack (large, per thread, with a guard page).
+- Kernel access only through the gate function it is given.
+- Behaviour defined by tables (syscall descriptions, mount table, profile).
 
 --------------------------------------------------------------------------
 ## 5a. Distribution profile
@@ -1074,14 +1106,16 @@ instead of ~1.50 ms; `pidfd_getfd` works; an executable linked at
 0x7f00000000 ran 20 of 20 times; in a 32-bit process every candidate fixed
 address is free (stack near 0xffb0..., mappings below 0xf780...).
 
-Third review, verified on a host, device probe K pending: a code page
-replaced 2000 times by `mremap` while another thread executes it (no
-crash, the thread sees the patched code); a filter added to all threads
-at once (TSYNC); under a ptrace freeze, pipe and socket reads without a
-timeout continue, a socket read with `SO_RCVTIMEO` returns EINTR; a free
-pocket below 0x400000 (`mmap_min_addr` 4096 on the host). The mode-0000
-tripwire cannot be checked on the host (the test runs as root there, which
-overrides permissions); on the device the app has no such power.
+Third review, verified on the device: a code page replaced 2000 times by
+`mremap` while another thread executes it (no crash, the thread sees the
+patched code); a filter added to all threads at once (TSYNC); under a
+ptrace freeze, pipe and socket reads without a timeout continue, a socket
+read with `SO_RCVTIMEO` returns EINTR; the space below 0x400000 is free;
+a mode-0000 directory stops resolution with EACCES both through a symlink
+(`/etc/mtab -> /proc/...`) and by absolute path (relative paths that leave
+their directory reach the same check through the absolute fallback of
+4.6); eight engine processes run at once, each as a foreground service,
+sharing one notification.
 
 Learned patching and the keeper, verified on the device: a page of
 file-backed code replaced at the same address by a patched anonymous copy
@@ -1121,8 +1155,9 @@ replaced later.
    numbers, descriptors, address ranges, per architecture), from which the
    filter is generated.
 2. Runtime core: interception, gate, runtime stacks, signal virtualization
-   (including leaving the runtime before handlers, tested with
-   `siglongjmp` and thread cancellation), continuity (token descriptor,
+   (deferred asynchronous signals; leaving the runtime before handlers,
+   tested with `siglongjmp` and thread cancellation), the engine's own
+   allocator, continuity (token descriptor,
    reserved descriptors and address range, shared state file with
    crash-safe updates).
 3. Namespaces: mount (all backends' interfaces; rootfs, passthrough,

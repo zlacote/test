@@ -1193,17 +1193,20 @@ static int k_tripwire(void) {
   int b = (int)syscall(437, rfd, "/proc/self/status", &h, sizeof h);
   int eb = b < 0 ? errno : 0;
   int efd = openat(rfd, "etc", O_PATH | O_DIRECTORY);
-  int c = (int)syscall(437, efd, "../proc/x", &h, sizeof h);
+  /* A relative path that leaves its directory: the runtime first tries
+   * RESOLVE_BENEATH, gets EXDEV and falls back to the absolute route. */
+  struct how hb = {O_RDONLY, 0, 0x08 /* RESOLVE_BENEATH */};
+  int c = (int)syscall(437, efd, "../proc/x", &hb, sizeof hb);
   int ec = c < 0 ? errno : 0;
   struct stat stb;
   int ls = fstatat(rfd, "proc", &stb, AT_SYMLINK_NOFOLLOW);
-  printf("    through a symlink into it: %s; absolute path into it: %s; relative path into it: %s; "
+  printf("    through a symlink into it: %s; absolute path into it: %s; relative path leaving its directory: %s; "
          "stat of the directory itself: %s (mode %o)\n",
          ea ? strerror(ea) : "opened", eb ? strerror(eb) : "opened", ec ? strerror(ec) : "opened",
          ls ? strerror(errno) : "ok", ls ? 0 : (unsigned)(stb.st_mode & 07777));
   snprintf(p, sizeof p, "%s/proc", root);
   chmod(p, 0700);
-  return ea == EACCES && eb == EACCES && ec == EACCES ? 0 : WRONG;
+  return ea == EACCES && eb == EACCES && ec == EXDEV ? 0 : WRONG;
 }
 static int k_low_pocket(void) {
   char b[32] = {0};
