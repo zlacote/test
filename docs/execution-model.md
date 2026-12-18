@@ -35,10 +35,14 @@ the two consistent.
    sandbox, enforced by Android. Ayana never grants more than the app has.
    Separation between containers protects against accidents, not against a
    hostile program. The engine therefore never fights programs.
-4. **Virtual truth first.** Values Ayana virtualizes (paths, user ids, file
-   metadata, process names) are answered from Ayana's own record. Reverse
-   translation of kernel output is only a fallback for when the record is
-   unknown (for example right after exec).
+4. **Truth lives where it is exact and cheap.** Locations (current
+   directory, directory descriptors) are held by the kernel: their real path
+   maps back to exactly one virtual path, so Ayana keeps no records for them.
+   Values the kernel cannot hold (virtual identities, file metadata, program
+   names, `/proc/self/exe`) are kept by Ayana and answered from its record.
+   No record is kept where the kernel already has the exact answer: records
+   need bookkeeping on hot syscalls (close, dup) and that is both slower and
+   a source of bugs.
 5. **Both directions.** Every virtualized value is translated wherever it
    crosses the program/kernel boundary, inbound and outbound. A value kind
    is not "supported" until every crossing point is listed.
@@ -74,7 +78,19 @@ the two consistent.
 ```
 
 The Android app (Kotlin, the existing shell UI) never knows the container's
-file layout. Image download and extraction belong to the runtime.
+file layout. The resident runtime stays small and freestanding: anything
+that needs TLS, large libraries or Android APIs is not in it (see 6, 7).
+
+### 2.1 On disk
+```
+files/
+  containers/<name>/rootfs/        image content, symlinks exactly as shipped
+  containers/<name>/rootfs/.ayana/ hidden: hard link store, container state
+  images/                          downloaded layers (deleted after extraction)
+```
+Nothing lives in the cache directory. The native library directory path
+changes on every app update and contains '=' characters: it is never stored
+on disk and never passed through tools that parse NAME=VALUE (env).
 
 --------------------------------------------------------------------------
 ## 3. The model (what a program sees)
@@ -100,8 +116,11 @@ and are shared by all processes of a container.
 - Map `app uid <-> 0` (same meaning as Linux `uid_map` "0 <app uid> 1").
 - Per-process credentials (real, effective, saved, fs; groups), inherited
   across fork and exec. setuid/setgid/setgroups change them virtually.
+- exec honours virtual setuid/setgid bits (sudo, su, passwd work as on
+  Linux).
 - Per-file virtual metadata (owner, group, mode bits including setuid,
-  device numbers) in xattr `user.ayana.*` on the file itself. Absent xattr
+  device numbers) in xattr `user.ayana.*` on the file itself. Image
+  extraction writes it from the tar headers. Absent xattr
   means "owned by root, real mode". Reads are cached by the runtime keyed by
   (dev, inode, ctime), because one getxattr costs more than a stat
   (2.0 us vs 1.4 us on device).
@@ -119,7 +138,7 @@ and are shared by all processes of a container.
 ### 3.4 Emulation of what the kernel lacks
 | Missing | Emulation |
 |---|---|
-| Hard links (EACCES in app storage) | content stored once in a hidden store inside the rootfs; every name is a symlink to it, presented to programs as a regular file with the right link count |
+| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented to programs as a regular file with the right link count (stat, lstat, readlink, readdir `d_type`); the store is hidden from directory listings |
 | Syscalls the platform kills (SIGSYS) | `ENOSYS` where the program has a fallback (set_robust_list, rseq); otherwise emulated |
 | `clone3` | answered `ENOSYS` (glibc falls back to `clone`); avoids `CLONE_CLEAR_SIGHAND` dropping the runtime |
 | `/proc` entries denied | `generated` backend |
@@ -168,25 +187,38 @@ untagged SIGSYS always belongs to the program.
 ### 4.5 Continuity (the runtime stays in every process)
 - SIGSYS is never really blocked or replaced; the program's view is virtual.
 - `clone3` -> ENOSYS (see 3.4).
-- `execve` is re-routed: the runtime re-executes itself with the target and
-  one state token (container, credentials, generation). One token, not a set
-  of flags.
+- Every `execve` goes through the runtime, whatever the target (glibc,
+  static, bionic `/system/bin/*`, 32-bit): the runtime re-executes itself
+  with the target and one state token (container, credentials, generation,
+  shared state). One token, not a set of flags. A program the runtime did
+  not load would inherit the filter without the handler and die.
+- Container-wide state that changes at run time (mount table rows, hard link
+  counts) lives in one shared memory object per container, named by the
+  state token.
 - `vfork` children share the parent's memory: they must not modify the
-  runtime's records; their changes are kept separate until exec.
+  runtime's per-process records (credentials, virtual signal state); their
+  changes are kept separate until exec.
 
 ### 4.6 Path resolution
-1. First component matches a `passthrough`/`generated`/`directory` row ->
-   that backend.
-2. Otherwise resolve in-root: `openat2(rootfd, virtual_path, RESOLVE_IN_ROOT)`
-   for the parent (or the object itself), then the `*at()` operation on the
-   last component.
-3. Relative paths and `dirfd`-relative paths are turned into virtual absolute
-   paths first. The runtime records the virtual path of the current
-   directory and of every directory descriptor; unknown ones (inherited
-   across exec) are recovered once from `/proc/self/fd` by reverse
-   translation.
-4. Outbound paths (`getcwd`, `/proc/self/fd/*`, `/proc/self/exe`,
-   `mountinfo`) are answered from the record.
+All cases are resolved by the kernel; the runtime only steps in when the
+kernel says the path leaves its start point.
+1. Absolute path, first component matches a `passthrough`/`generated`/
+   `directory` row -> that backend.
+2. Other absolute path -> `openat2(rootfd, path, RESOLVE_IN_ROOT)` for the
+   parent (or the object itself), then the `*at()` operation on the last
+   component.
+3. Relative path (to the current directory or to a dirfd) -> first the
+   kernel with `RESOLVE_BENEATH`. It succeeds for ordinary paths and returns
+   EXDEV exactly when the path would leave the start directory (`..` above
+   it, or an absolute symlink). Only then: real path of the start directory
+   (`/proc/self/fd/N` or getcwd) -> virtual path -> case 1 or 2.
+   (Verified on a host: plain path opened directly; absolute symlink and
+   `..` both EXDEV.)
+4. A final component that is an absolute symlink, for operations that follow
+   it (stat, open), is resolved the same way.
+5. Outbound paths: `getcwd`, `/proc/self/fd/*`, `mountinfo` by exact reverse
+   translation; `/proc/self/exe` and `/proc/<pid>/cmdline` from the runtime's
+   record (the real ones show the runtime binary).
 Measured: in-root resolution is not slower than opening the long real path
 (3.3 us vs 4.2 us).
 
@@ -215,6 +247,18 @@ Constraints on the engine:
 - behaviour defined by tables (syscall descriptions, mount table, profile).
 
 --------------------------------------------------------------------------
+## 5a. Distribution profile
+
+What a distribution needs beyond the image, as data:
+- user database entries so names resolve (root, the app uid if seen);
+- `/etc/resolv.conf` and `/etc/hosts` as `generated` rows;
+- service start policy (`policy-rc.d` returning 101) until `systemctl`
+  compatibility exists;
+- environment defaults (PATH, LANG, TERM, `DEBIAN_FRONTEND` for
+  non-interactive runs);
+- the apt hook for the storage check (6).
+
+--------------------------------------------------------------------------
 ## 6. Bridge (Android side, Kotlin)
 
 - DNS servers of the active network -> generated `/etc/resolv.conf`, updated
@@ -232,6 +276,9 @@ Constraints on the engine:
   later).
 - The bridge's sockets live in app-private storage; no other app can reach
   them.
+- Image download: the bridge fetches layers from the OCI registry (Android's
+  HTTPS stack); a native manager tool (not the resident runtime) extracts
+  them, applying OCI whiteouts and writing ownership into xattrs.
 
 --------------------------------------------------------------------------
 ## 7. Product decisions
@@ -243,8 +290,10 @@ Constraints on the engine:
   through the translator.
 - An app update stops all container processes (Android behaviour); the user
   is warned before updating.
-- The platform's blocked-syscall list differs per device; the runtime
-  measures it on first start (~1 s) and stores it.
+- The platform's blocked-syscall list differs per device; it is measured on
+  first start (~1 s) and again whenever the Android build fingerprint
+  changes.
+- Default user in a container: root, as in Docker.
 - glibc is LGPL: the patched glibc's source is published with the project.
 
 --------------------------------------------------------------------------
@@ -277,11 +326,22 @@ Costs: plain syscall 0.22 us, trapped 0.82 us; getxattr 2.0 us; stat
 1.4 us; process start through the runtime ~1.5 ms.
 
 --------------------------------------------------------------------------
+## 8a. Diagnostics and testing
+
+- Trace mode (environment switch) reports every emulated or platform-blocked
+  syscall once per process.
+- Conformance: the same command list runs on a real Linux (CI) and in Ayana;
+  outputs are compared, every difference is a model gap or a documented
+  emulation.
+- The device test app (`android/`, `probe/`) stays: every new kernel
+  assumption gets a probe before code depends on it.
+
+--------------------------------------------------------------------------
 ## 9. Build order
 
 1. Engine boundary and syscall description tables.
 2. Runtime on the new model (translator entry point): mount table with
-   in-root resolution, cwd/fd records, identity with xattr metadata,
+   in-root and beneath-cwd resolution, identity with xattr metadata,
    continuity rules, SIGSYS virtualization, runtime stacks.
 3. Conformance testing in CI: the same commands on real Linux and in Ayana,
    outputs compared.
