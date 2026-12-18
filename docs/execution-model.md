@@ -750,9 +750,11 @@ compatibility promise. What must stay readable across app versions is the
 snapshot format (9).
 
 Constraints on the engine, and why:
-- **No libc and no program memory.** The engine runs inside the program's
-  process, possibly while the program is in the middle of its own `malloc`
-  or holds its own locks; using them would deadlock or corrupt them.
+- **No libc and no program memory.** The engine runs inside every kind of
+  program: many have no malloc at all (static Go programs, programs without
+  libc), others use a different one, and a trapped syscall can come from
+  inside the program's own allocator while it holds its lock, so calling it
+  again from the same thread would deadlock. The engine brings its own.
 - **Its own allocator, which is safe because nothing re-enters it.** A trap
   happens only when the program makes a syscall, and the runtime's own
   syscalls go through the gate and never trap, so no trap can arrive while
@@ -768,7 +770,13 @@ Constraints on the engine, and why:
 - **Never hold a lock across a blocking syscall.** Blocking syscalls are the
   only points where the engine can be interrupted by a program signal
   (4.4); holding nothing there makes leaving the runtime at that point
-  always safe.
+  always safe. This is the Linux kernel's own discipline (kernel code may
+  not sleep while holding a spinlock, and signals interrupt only sleeping
+  syscalls), not an extra rule; the engine's lock functions check it in
+  test builds, so a violation fails the tests instead of relying on care.
+- **Deferral is what the kernel does too**: a signal that arrives while the
+  kernel works on a syscall is delivered when the syscall returns. Without
+  a pending signal the cost is one flag check at the runtime's exit.
 - **State shared between processes stays in fixed cells** (4.5), not in an
   allocator: that is required by crash safety across processes, not by
   memory management.
