@@ -1,9 +1,14 @@
 # Ayana - Execution Model (v2)
 
-Status: design agreed, foundation verified on device, implementation not
+Status: design complete, foundation verified on device, implementation not
 started (the code in `launcher/` and `probe/` is a prototype and a test
 harness, not the product). This document supersedes the v1 "Full Execution
 Model". It is the single source of truth for how Ayana runs Linux programs.
+
+The whole design is decided up front. Section 11 is the order of building,
+not a list of postponed decisions: no part is a temporary stand-in that a
+later part replaces, and every interface a later part needs exists from the
+start.
 
 Reference device for all measurements: Samsung SM-S911B (Galaxy S23),
 Android 17 (SDK 37), kernel 5.15, page size 4 KB, app targetSdk 35
@@ -25,41 +30,53 @@ the two consistent.
 ## 1. Principles
 
 1. **Native execution.** Programs run their own unmodified code on the CPU.
-   There is no external supervisor (no ptrace). Interception happens inside
-   the process and costs one trap (~0.6 us) only where needed.
+   There is no external supervisor: interception happens inside the process
+   and costs one trap (~0.75 us) only where needed. A ptrace supervisor was
+   measured and rejected: every signal of a traced process costs ~24 us
+   instead of ~1.3 us (host), and every trap is a signal.
 2. **No refusal category.** Inside the container everything is made to work;
    the only question is the cost of the emulation. The real limits are
    outside the container: the phone itself, Android's process lifecycle, and
-   hardware that Android exposes through no API.
+   hardware that Android exposes through no API. Each remaining seam is
+   listed in 10 with its exact extent.
 3. **Compatibility, not security.** The security boundary is the Android app
    sandbox, enforced by Android. Ayana never grants more than the app has.
    Separation between containers protects against accidents, not against a
    hostile program. The engine therefore never fights programs.
-4. **Truth lives where it is exact and cheap.** Locations (current
-   directory, directory descriptors) are held by the kernel: their real path
-   maps back to exactly one virtual path, so Ayana keeps no records for them.
-   Values the kernel cannot hold (virtual identities, file metadata, program
-   names, `/proc/self/exe`) are kept by Ayana and answered from its record.
-   No record is kept where the kernel already has the exact answer: records
-   need bookkeeping on hot syscalls (close, dup) and that is both slower and
-   a source of bugs.
+4. **Truth lives where it is exact and cheap.** Where the kernel holds the
+   exact answer (locations, directory descriptors, process numbers while
+   they are equal to the real ones), Ayana keeps no record. Values the
+   kernel cannot hold (virtual identities, file metadata, program names,
+   `/proc/self/exe`, numbers that differ from the real ones) are kept by
+   Ayana and answered from its record. Records need bookkeeping on hot
+   syscalls, which is both slower and a source of bugs.
 5. **Both directions.** Every virtualized value is translated wherever it
    crosses the program/kernel boundary, inbound and outbound. A value kind
    is not "supported" until every crossing point is listed.
 6. **Borrowed model.** The model is Linux's own: namespaces (mount, user,
-   ipc, uts, net) plus emulation of what the Android kernel lacks. Ayana
-   does not invent categories.
-7. **Specifics are data.** Which syscall carries a path in which argument,
-   which syscalls the platform blocks, what a distribution needs: tables and
-   profiles, not code branches. Adding a case is adding a row.
+   pid, ipc, uts, net, cgroup, time) plus emulation of what the Android
+   kernel lacks. Ayana does not invent categories.
+7. **Specifics are data.** Which syscall carries a path or a process number
+   in which argument, which syscalls the platform blocks, what a
+   distribution needs, which GPU path a device has: tables and profiles,
+   not code branches. Adding a case is adding a row.
 8. **Use the kernel's own mechanisms.** What the kernel will not store in the
    needed form, Ayana stores with kernel facilities (xattrs, symlink
-   indirection, in-root resolution), not in side databases.
+   indirection, in-root resolution, PI futexes), not in side databases.
 9. **One engine, two entry points.** The seccomp translator is the reference
-   implementation. A patched glibc is a later accelerator that calls the same
-   engine and must give byte-identical results.
+   implementation. A patched libc (the accelerator) calls the same engine
+   directly and must give byte-identical results.
 10. **Nothing important in the cache directory.** Android may clear it under
     storage pressure (observed on device).
+11. **Invisible to observers.** Everything a program can observe about
+    itself or another process (proc files, ptrace, signal state, memory
+    maps, descriptor lists, limits) shows the virtual world. The list of
+    observation surfaces (8) is kept complete like the list of crossing
+    points.
+12. **Death is not loss.** Android can kill the app; the design does not
+    pretend otherwise. Processes are split into failure domains where the
+    boundary is natural and cheap, every death runs the cleanup the kernel
+    would run, and running programs can be saved and restored (9).
 
 --------------------------------------------------------------------------
 ## 2. Architecture
@@ -67,25 +84,48 @@ the two consistent.
 ```
   IMAGE + PROFILE        data: OCI image (Debian by default) + distro profile
         |
-  RUNTIME                one native binary, resident in every process:
-  (C, later Reca core)   loader, interception, engine, continuity
+  RUNTIME                one native binary, resident in every container
+  (C; engine may be      process: loader, interception, engine, continuity,
+   Reca behind 5)        snapshot writer
+        |
+  ACCELERATOR            patched libc (glibc; musl) calling the engine
+                         directly; selected per image by the profile
         |
   BRIDGE                 Kotlin, part of the Android app: only what needs
                          Android APIs (DNS, network changes, storage,
-                         foreground service, settings, file access, display)
+                         memory pressure, foreground service, settings,
+                         file access, display, audio, clipboard, intents)
         |
-  ACCELERATOR (later)    patched glibc calling the engine directly
+  HELPERS                separate native processes started on demand:
+                         image manager, userspace network stack, display
+                         and audio servers, GPU forwarding
 ```
 
-The Android app (Kotlin, the existing shell UI) never knows the container's
-file layout. The resident runtime stays small and freestanding: anything
-that needs TLS, large libraries or Android APIs is not in it (see 6, 7).
+The Android app never knows the container's file layout. The resident
+runtime stays small and freestanding: anything that needs TLS, large
+libraries or Android APIs is a helper or the bridge, not the runtime.
 
-### 2.1 On disk
+### 2.1 Android processes (failure domains)
+- **UI process**: the shell interface. Holds no container process; Android
+  may kill it freely.
+- **Engine processes**: each runs a foreground service and is the parent and
+  child subreaper of the container processes it starts. The design allows
+  one engine per terminal session (or per group of sessions): a session
+  killed by Android does not take the others with it. Each engine costs
+  10-20 MB, so the grouping is a setting; the default is one engine.
+- Container state is never owned by an engine process: it lives in a shared
+  state file (4.5), so any engine can serve any container and a dead engine
+  loses only its own processes.
+- Terminal scrollback and session metadata are kept by the bridge on disk,
+  so a restored session shows its history.
+
+### 2.2 On disk
 ```
 files/
   containers/<name>/rootfs/        image content, symlinks exactly as shipped
-  containers/<name>/rootfs/.ayana/ hidden: hard link store, container state
+  containers/<name>/rootfs/.ayana/ hidden: hard link store
+  containers/<name>/state          shared state file (mapped by every process)
+  containers/<name>/snapshots/     last complete snapshot + one in progress
   images/                          downloaded layers (deleted after extraction)
 ```
 Nothing lives in the cache directory. The native library directory path
@@ -95,29 +135,45 @@ on disk and never passed through tools that parse NAME=VALUE (env).
 --------------------------------------------------------------------------
 ## 3. The model (what a program sees)
 
-### 3.1 Mount table (mount namespace)
-One table of `virtual prefix -> backend`. Backends:
+Every namespace kind is a virtual object; each process points to one object
+of each kind. A container is simply the first set. `unshare`, `clone` flags
+and `setns` inside the container create and join further objects exactly as
+on Linux, so nested sandboxes (bubblewrap, flatpak, rootless podman,
+systemd service sandboxing, browser sandboxes) use the same machinery as
+the container itself.
+
+### 3.1 Mount namespace
+One table of `virtual prefix -> backend` per mount namespace. Backends:
 - `rootfs`: the image directory; paths resolve **inside** it by the kernel
   (`openat2(RESOLVE_IN_ROOT)`), so absolute symlinks stay correct and are
   stored on disk exactly as the image has them.
-- `passthrough`: a real Android path (`/proc`, `/dev`, `/sys`, `/storage`,
-  `/data`, `/system`, `/apex`, `/vendor`).
-- `generated`: content produced by Ayana (`/proc/stat`, `/proc/uptime`,
-  `/proc/<pid>/cmdline`, `/proc/self/exe`, `/etc/resolv.conf` from the
-  bridge).
+- `passthrough`: a real Android path (`/proc` parts that are allowed, `/dev`
+  nodes, `/storage`, `/system`, `/apex`, `/vendor`).
+- `generated`: content produced by Ayana (`/proc` views, `/sys` views,
+  cgroup files, `/etc/resolv.conf` from the bridge, `/etc/localtime`).
 - `directory`: a plain directory standing in for a kernel object
-  (`/dev/shm`).
-- `bridge` (later): a folder served through Android APIs.
+  (`/dev/shm`, POSIX message queues, tmpfs).
+- `overlay`: a union of directories with whiteouts, resolved by the runtime
+  (container engines inside Ayana, image layers).
+- `image`: a filesystem image file read and written by the runtime acting
+  as the driver (loop mounts, squashfs, ext4 images).
+- `fuse`: a FUSE server inside the container; the runtime is the kernel side
+  of `/dev/fuse`.
+- `bridge`: a folder served through Android APIs (storage access framework).
 
-User `mount` (bind, tmpfs, image) adds rows. Rows can be added at run time
-and are shared by all processes of a container.
+`mount`, `umount2` and the new mount API add and remove rows; mount
+propagation flags are honoured between namespaces. Rows can change at run
+time and are shared through the shared state file.
 
-### 3.2 Identity (user namespace)
+### 3.2 User namespace (identity)
 - Map `app uid <-> 0` (same meaning as Linux `uid_map` "0 <app uid> 1").
-- Per-process credentials (real, effective, saved, fs; groups), inherited
-  across fork and exec. setuid/setgid/setgroups change them virtually.
-- exec honours virtual setuid/setgid bits (sudo, su, passwd work as on
-  Linux).
+  Nested user namespaces get their own maps.
+- Per-process credentials (real, effective, saved, fs; groups;
+  capabilities: permitted, effective, inheritable, bounding, ambient),
+  inherited across fork and exec, changed by the setuid family, setgroups,
+  capset and prctl.
+- exec honours virtual setuid/setgid bits and file capabilities (sudo, su,
+  passwd, ping work as on Linux).
 - Permission checks are emulated for non-root virtual users, because the
   real kernel sees one owner (the app) for every file and would allow
   everything. Checked: the object and its parent directory for every
@@ -130,46 +186,128 @@ and are shared by all processes of a container.
   the default user, so the user's own photos and downloads are editable
   without sudo.
 - Per-file virtual metadata (owner, group, mode bits including setuid,
-  device numbers) in xattr `user.ayana.*` on the file itself. Image
-  extraction writes it from the tar headers. Absent xattr
-  means "owned by root, real mode". Reads are cached by the runtime keyed by
-  (dev, inode, ctime), because one getxattr costs more than a stat
-  (2.0 us vs 1.4 us on device).
+  device numbers, file capabilities, other `security.*`/`trusted.*`
+  attributes) in xattr `user.ayana.*` on the file itself. Image extraction
+  writes it from the tar headers. Absent xattr means "owned by root, real
+  mode". Reads are cached by the runtime keyed by (dev, inode, ctime),
+  because one getxattr costs more than a stat (2.5 us vs 2.0 us on device).
 
-### 3.3 IPC, UTS, network view
-- SysV shared memory, semaphores, message queues and POSIX shm: emulated over
-  files in the `/dev/shm` directory backend plus shared futexes (verified).
-- Hostname: virtual.
-- Network: the container shares the app's network. Interface listing
-  (`RTM_GETLINK` is denied) is synthesized from permitted queries
-  (`RTM_GETADDR`, ioctls). DNS comes from the active Android network via the
-  bridge. A full own network stack (own IPs, firewall) is possible later
-  through Android `VpnService`.
+### 3.3 PID namespace
+- **Virtual numbers equal the real ones by default.** Translation is the
+  identity, costs nothing, and the kernel stays exact for everything that
+  stores numbers itself (futex owner words, `CLONE_*_SETTID`, wait).
+- A number differs from the real one only where reality forces it: the
+  first process of a pid namespace sees itself as 1, and a process restored
+  from a snapshot keeps its old number while its real one is new. Such
+  processes are marked "translated" in the shared state; only they pay.
+- The process table (virtual number, real number, parent, process group,
+  session, namespace, liveness generation) lives in the shared state file.
+  It is also the authority for "is this number alive", so a reused real
+  number is never mistaken for a dead process.
+- Crossing points (all translated for marked processes): return values of
+  getpid, gettid, getppid, getpgid, getsid, set_tid_address, fork/clone;
+  arguments of kill, tkill, tgkill, rt_sigqueueinfo, rt_tgsigqueueinfo,
+  pidfd_open, pidfd_send_signal, wait4, waitid, setpgid, getpgid, getsid,
+  sched_*, ioprio_*, prlimit64, process_vm_readv/writev, ptrace,
+  get_robust_list, `F_SETOWN`/`F_GETOWN`, `F_GETLK` (`l_pid`),
+  `TIOCGPGRP`/`TIOCSPGRP`/`TIOCGSID`; `si_pid` in delivered and waited
+  siginfo; `SCM_CREDENTIALS` and `SO_PEERCRED`; kernel-written thread ids
+  in memory (`CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`); `/proc/<pid>`
+  path names and every number inside `/proc` files.
+- Futex words that carry an owner id (PI and robust mutexes) hold virtual
+  numbers in translated processes; the kernel cannot interpret them, so for
+  those processes the PI futex operations are carried out by the engine
+  (3.6).
+- Signal delivery to translated processes passes through a runtime
+  trampoline (rt_sigaction is trapped anyway) that rewrites `si_pid` before
+  the program's handler runs. Untranslated processes get their handlers
+  installed directly.
 
-### 3.4 Emulation of what the kernel lacks
-| Missing | Emulation |
-|---|---|
-| `chroot` (killed by platform) | per-process root: the in-root base of the process changes; nothing else needed |
-| robust futex list (`set_robust_list`, killed) | recorded per thread; on thread exit and on trapped exit the runtime walks the list and marks owner-died + wakes waiters. Gap: a process killed by SIGKILL cannot run this; a waiter on a robust mutex held by it is woken only by its own timeout |
-| `rseq` (killed) | ENOSYS: pure optimisation, glibc runs without it |
-| uid/gid changes (setuid family, setgroups: killed or EPERM) | virtual credentials (3.2) |
-| SysV IPC, POSIX message queues (killed) | files + shared futexes (3.3) |
-| `accept` (killed) | `accept4` with flags 0 |
-| `sethostname`, `setdomainname`, `clock_settime`, `settimeofday`, `adjtimex` (killed) | virtual UTS and virtual clock offset |
-| `mount`, `umount2`, new mount API (killed) | mount table rows |
-| `syslog` (dmesg) | generated, Ayana's own log |
-| kernel modules, kexec, swap, reboot, acct, quotas (killed) | virtual success, no effect |
-| `io_uring_*` (killed) | ENOSYS: libraries fall back to ordinary I/O |
-| `futex_waitv` (killed) | emulated over ordinary futexes |
-| memory policy (`mbind` family), `kcmp`, fanotify, keyrings, `memfd_secret` (killed) | ENOSYS or neutral success, per the syscall table |
-| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented to programs as a regular file with the right link count (stat, lstat, readlink, readdir `d_type`); the store is hidden from directory listings |
-| Syscalls the platform kills (SIGSYS) | `ENOSYS` where the program has a fallback (set_robust_list, rseq); otherwise emulated |
-| `clone3` | answered `ENOSYS` (glibc falls back to `clone`); avoids `CLONE_CLEAR_SIGHAND` dropping the runtime |
-| `/proc` entries denied | `generated` backend |
-| Time changes | virtual clock offset (time namespace) |
-| systemd | first: compatible `systemctl` reading unit files; later: full emulation (PID 1, cgroup view) |
-| mount of images, FUSE | runtime acts as the filesystem driver |
-| Kernel modules | virtual success |
+### 3.4 IPC, UTS, time, cgroup
+- SysV shared memory, semaphores (with `SEM_UNDO`), message queues and POSIX
+  message queues and shm: emulated over files in the `/dev/shm` directory
+  backend plus shared futexes (verified). Their per-process cleanup at death
+  is part of 3.6.
+- Hostname and domain name: virtual, per UTS namespace.
+- Time namespace and clock changes: a virtual clock offset. The vDSO reads
+  the clock without a syscall, so a namespace with a non-zero offset gets a
+  runtime-supplied vDSO image that calls the real one and adds the offset;
+  with offset zero the real vDSO is used (zero cost).
+- cgroup v2: a generated filesystem with the full interface. Membership is
+  virtual. Limits are enforced by the runtime: `pids.max` at fork,
+  `memory.max` by accounting resident memory of the members and emulating
+  the cgroup OOM kill, `cpu.weight`/`cpu.max` through priorities and
+  throttling of the members, `cgroup.freeze` and `cgroup.kill` directly.
+
+### 3.5 Network namespace
+- The first namespace shares the app's network (as Docker's host network).
+  Interface listing (`RTM_GETLINK` is denied) is synthesized from permitted
+  queries (`RTM_GETADDR`, ioctls). DNS comes from the active Android network
+  via the bridge.
+- Further namespaces (created by `unshare`/`clone` inside the container)
+  start empty with a loopback interface, as on Linux. Their sockets are
+  emulated by the runtime at socket level: traffic between namespaces over
+  virtual interfaces (veth, bridges) is routed by Ayana, and traffic leaving
+  to the outside is sent through real sockets of the first namespace
+  (address translation, as a NAT router would).
+- Packet-level interfaces (tun/tap, `AF_PACKET`, raw sockets inside a
+  nested namespace) are served by a userspace TCP/IP stack in a helper
+  process, attached to that namespace.
+- Netfilter (iptables, nftables over netlink): rules are kept per namespace.
+  In nested namespaces they act on the emulated traffic with full
+  semantics. In the first namespace they are enforced at connection level
+  (connect, bind, accept, sendto) by the runtime.
+- Raw ICMP sockets (denied) are served by ICMP datagram sockets (allowed),
+  which is what ping needs.
+- Ports opened in the first namespace are reachable from other apps on the
+  phone through localhost, as for any Android app; Ayana shows which ports
+  are open.
+
+### 3.6 Death: the kernel's cleanup for emulated objects
+When a process dies, Linux cleans up after it: robust mutexes are marked
+owner-died, `SEM_UNDO` adjustments are applied, message queue notifications
+and SysV attach counts are released, tracees are detached, the parent gets
+SIGCHLD. For everything Ayana emulates, Ayana must do the same. The design
+makes sure the runtime gets control on every kind of death:
+- **Normal exit** (exit, exit_group, thread exit): trapped; the runtime runs
+  the cleanup first.
+- **Death by a signal with a default action** (SIGTERM, SIGINT from Ctrl-C,
+  SIGHUP, SIGPIPE, SIGSEGV and other crashes, SIGABRT): for every such
+  signal the program leaves at `SIG_DFL`, the runtime installs its own
+  handler (the program still sees `SIG_DFL`). The handler runs the cleanup
+  on the runtime stack, restores the default action and re-raises the
+  signal, so the exit status and core semantics are exactly the kernel's
+  (verified).
+- **SIGKILL sent from inside the container** (kill, tgkill, pidfd_send_signal,
+  process group kills, `timeout -s KILL`): the sending syscall is trapped
+  (it carries a process number anyway). Instead of SIGKILL the target gets
+  a runtime-reserved signal that is never blocked; its runtime runs the
+  cleanup and then kills itself with a real SIGKILL, so the parent sees
+  exactly "killed by SIGKILL". A target that is stopped is cleaned from
+  outside first (process_vm_readv of its robust list, verified for own
+  children). A target that does not respond within a short bound gets the
+  real SIGKILL, as Linux would.
+- **Kernel-originated deaths that are really container policy**:
+  `RLIMIT_CPU` hard limit and cgroup OOM are emulated by Ayana, so they take
+  the path above. `PR_SET_PDEATHSIG` is implemented with a runtime-reserved
+  catchable signal (verified: delivered on parent death), after which the
+  runtime performs the requested signal through the default-death path.
+- **SIGKILL from outside the container** (Android killing processes, the
+  kernel OOM killer, adb): no code of the victim runs. Watchers learn of the
+  death through pidfd (verified). What is still made exact:
+  - robust mutexes in processes using the accelerator are PI futexes: for
+    waiters present at the moment of death the kernel itself marks
+    owner-died and hands the lock over (verified on device); a locker that
+    arrives later finds the dead owner through `FUTEX_LOCK_PI` failing,
+    which the engine traps (the operation identifies the word as a robust
+    PI mutex unambiguously) and completes as the kernel's robust list would;
+  - SysV and message queue state lives in Ayana's shared files, so a watcher
+    applies `SEM_UNDO` and releases the dead process's records;
+  - the process table entry is closed with the liveness generation.
+  What is not: a cross-process robust mutex inside a program that runs
+  without the accelerator (static binaries, other libcs without an
+  accelerator) cannot be recovered, because its robust list was in the dead
+  process's private memory. Listed in 10.
 
 --------------------------------------------------------------------------
 ## 4. The mechanism (how)
@@ -183,15 +321,25 @@ Files in app data cannot be executed (`execute_no_trans`), but they can be
 mapped executable when unmodified (verified). The runtime binary is shipped
 as `lib*.so` in the APK native library directory (the only executable
 location, `extractNativeLibs` / legacy packaging). It maps the program's
-ELF interpreter (`ld.so`) or a static ELF into memory and jumps to it.
+ELF interpreter (`ld.so`) or a static ELF into memory and jumps to it. The
+program's argv, environment and auxiliary vector are exactly what the exec
+caller passed and what the kernel would build; the runtime's own state
+token never appears in them (4.5).
 
 ### 4.2 Interception
 - An own seccomp filter, inherited by all children, traps the syscalls that
   need the engine. Traps carry a tag in `SECCOMP_RET_DATA`; the newest
   filter's data wins (verified), so the runtime's tags are reliable even for
   syscalls the platform also traps.
-- The runtime's own syscalls go through one **gate** at a fixed address that
-  the filter allows.
+- The filter also inspects arguments where that keeps hot syscalls fast:
+  `close`/`dup2`/`dup3`/`fcntl(F_DUPFD)` are trapped only for the runtime's
+  reserved descriptor numbers; `mmap`/`munmap`/`mremap`/`mprotect`/`madvise`
+  only when they touch the runtime's address range; `futex` only for the
+  operations the engine must see (PI operations, and in translated
+  processes the owner-carrying ones).
+- The runtime's own syscalls go through one **gate** in the runtime's
+  address range; the filter allows syscalls whose instruction pointer is
+  the gate.
 - The filter covers every architecture the CPU runs: aarch64 and, because
   32-bit programs run on this device (verified), arm. Nothing passes
   untranslated. A 32-bit program lives in a 32-bit process, so the runtime
@@ -199,9 +347,10 @@ ELF interpreter (`ld.so`) or a static ELF into memory and jumps to it.
   engine source and differing in the syscall table. The filter, inherited
   across exec between the two, knows both gate addresses and both tables.
 - A program that installs its own seccomp filter (browser sandboxes,
-  minijail) has the filter patched before installation: a first rule lets
-  the runtime gate through. Otherwise the program's filter could kill the
-  runtime's own emulation work.
+  minijail, systemd services) has the filter patched before installation: a
+  first rule lets the runtime gate through. Its `SECCOMP_RET_TRACE` and
+  `SECCOMP_RET_USER_NOTIF` actions are served by the virtual ptrace (4.7)
+  and by the engine.
 
 ### 4.3 The SIGSYS handler
 - Registered with `SA_ONSTACK`: the kernel frame goes to the thread's
@@ -212,26 +361,47 @@ ELF interpreter (`ld.so`) or a static ELF into memory and jumps to it.
   therefore safe (verified: 2 KB stack crashes without alt stack, works
   with it).
 
-### 4.4 SIGSYS virtualization
-The real SIGSYS belongs to the runtime. The program sees a complete virtual
-SIGSYS: its handler, mask and pending state are recorded; a trap without a
-runtime tag is delivered to the program's handler exactly as the kernel
-would. The runtime's filter tags every platform-blocked syscall, so an
-untagged SIGSYS always belongs to the program.
+### 4.4 Signal virtualization
+- The real SIGSYS belongs to the runtime. The program sees a complete
+  virtual SIGSYS: its handler, mask and pending state are recorded; a trap
+  without a runtime tag is delivered to the program's handler exactly as the
+  kernel would. The runtime's filter tags every platform-blocked syscall, so
+  an untagged SIGSYS always belongs to the program.
+- The program's view of every signal disposition is virtual: default-death
+  handlers (3.6), the reserved parent-death signal and the `si_pid`
+  trampoline (3.3) are invisible to `rt_sigaction` queries, to `sigaltstack`
+  queries and to `/proc/<pid>/status` (SigCgt, SigBlk).
 
 ### 4.5 Continuity (the runtime stays in every process)
 - SIGSYS is never really blocked or replaced; the program's view is virtual.
-- `clone3` -> ENOSYS (see 3.4).
+- `clone3` -> ENOSYS (glibc falls back to `clone`); avoids
+  `CLONE_CLEAR_SIGHAND` dropping the runtime.
 - `execve` of `/proc/self/exe` means "the current program" (from the
   record), not the runtime binary.
 - Every `execve` goes through the runtime, whatever the target (glibc,
-  static, bionic `/system/bin/*`, 32-bit): the runtime re-executes itself
-  with the target and one state token (container, credentials, generation,
-  shared state). One token, not a set of flags. A program the runtime did
+  static, bionic `/system/bin/*`, 32-bit, a binfmt_misc rule): the runtime
+  re-executes itself with the target and one state token (container,
+  namespaces, credentials, generation). The token travels on a reserved
+  descriptor, never in argv, environment or auxv. A program the runtime did
   not load would inherit the filter without the handler and die.
-- Container-wide state that changes at run time (mount table rows, hard link
-  counts) lives in one shared memory object per container, named by the
-  state token.
+- **Shared state file**: container-wide state that changes at run time
+  (namespace objects, mount rows, process table, hard link counts, SysV
+  objects, cgroup tree) lives in one file per container, mapped shared by
+  every process. Because it is a file, not anonymous memory, it survives
+  the death of any process and of any engine. Every update is crash-safe:
+  written so that a process killed in the middle of an update leaves either
+  the old or the new value (generation counters, single-word commits).
+- **Reserved descriptors**: the runtime's descriptors (root directory,
+  shared state, token) sit at the top of the descriptor range. The program
+  is told a hard `RLIMIT_NOFILE` that excludes them; `close_range`,
+  `closefrom`-style loops, `dup2` onto them and `F_DUPFD` above them are
+  handled so the program gets Linux behaviour and the runtime keeps its
+  descriptors.
+- **Reserved address range**: the runtime image, gate, stacks and arenas
+  occupy one range chosen at container start in a region the kernel's own
+  placement never uses (measured per device: top of the address space
+  layout). The kernel already avoids it for non-fixed mappings; fixed
+  mappings into it are refused (10).
 - `vfork` children share the parent's memory: they must not modify the
   runtime's per-process records (credentials, virtual signal state); their
   changes are kept separate until exec.
@@ -239,8 +409,7 @@ untagged SIGSYS always belongs to the program.
 ### 4.6 Path resolution
 All cases are resolved by the kernel; the runtime only steps in when the
 kernel says the path leaves its start point.
-1. Absolute path, first component matches a `passthrough`/`generated`/
-   `directory` row -> that backend.
+1. Absolute path, first component matches a non-`rootfs` row -> that backend.
 2. Other absolute path -> `openat2(rootfd, path, RESOLVE_IN_ROOT)` for the
    parent (or the object itself), then the `*at()` operation on the last
    component.
@@ -257,23 +426,51 @@ kernel says the path leaves its start point.
    translation; `/proc/self/exe` and `/proc/<pid>/cmdline` from the runtime's
    record (the real ones show the runtime binary).
 Measured: in-root resolution is not slower than opening the long real path
-(3.3 us vs 4.2 us).
+(4.5 us vs 4.7 us on device).
+
+### 4.7 Debuggers (virtual ptrace)
+ptrace from inside the container is trapped; the engine of the tracer runs
+real ptrace underneath and filters what the debugger receives. Under real
+ptrace a trapped syscall shows as: the program's syscall entry and a fake
+exit, a SIGSYS stop, the runtime's own syscalls from the gate, and
+`rt_sigreturn` (verified on device). The virtual ptrace turns that into what
+Linux would show:
+- the program's syscall entry stop is kept; the fake exit, the SIGSYS stop,
+  the gate syscalls and `rt_sigreturn` are hidden; one exit stop with the
+  real result is synthesized when the handler returns;
+- registers and memory read through the debugger show the program at the
+  original syscall instruction; paths in arguments are the program's own;
+- a single step over a trapped syscall runs the whole emulation as one step;
+- memory in the runtime range reads as unmapped; breakpoints cannot land
+  there;
+- `TracerPid`, `PTRACE_TRACEME` conflicts, `PTRACE_O_TRACESECCOMP` and the
+  program filters' `RET_TRACE` are all virtual;
+- a traced process uses the translator path, not the accelerator, so the
+  debugger never sees the engine as ordinary function calls inside libc.
+The cost exists only while a process is being debugged.
 
 --------------------------------------------------------------------------
 ## 5. Engine boundary
 
 The engine is one component with a fixed interface, so it can be written in
 any language that compiles to machine code without a runtime (C now, Reca
-later) and be called from both entry points.
+possible) and be called from both entry points.
 
 ```
 /* Handle one syscall of the current process.
  * Returns 1 if handled (result in *ret), 0 to let the caller perform it. */
-int ayana_engine_syscall(struct ayana_proc *p, long nr, long args[6], long *ret);
-/* Process lifecycle hooks. */
-void ayana_engine_init(struct ayana_proc *p, const char *state_token);
+int  ayana_engine_syscall(struct ayana_proc *p, long nr, long args[6], long *ret);
+/* Process and thread lifecycle. */
+void ayana_engine_init(struct ayana_proc *p, int token_fd);
 void ayana_engine_fork(struct ayana_proc *p, int is_vfork);
 long ayana_engine_exec(struct ayana_proc *p, const char *path, char *const argv[], char *const envp[]);
+void ayana_engine_thread(struct ayana_proc *p, int event);    /* start, exit */
+/* Signals: delivery hook for virtual dispositions and death cleanup. */
+int  ayana_engine_signal(struct ayana_proc *p, int sig, siginfo_t *si, void *uctx);
+void ayana_engine_death(struct ayana_proc *p, int how);       /* cleanup, 3.6 */
+/* Snapshots, 9. */
+long ayana_engine_snapshot(struct ayana_proc *p, int writer_fd, int incremental);
+long ayana_engine_restore(struct ayana_proc *p, int reader_fd);
 ```
 
 Constraints on the engine:
@@ -287,18 +484,20 @@ Constraints on the engine:
 ## 5a. Distribution profile
 
 What a distribution needs beyond the image, as data:
-- user database entries so names resolve (root, the app uid if seen);
-- `/etc/resolv.conf` and `/etc/hosts` as `generated` rows;
-- service start policy (`policy-rc.d` returning 101) until `systemctl`
-  compatibility exists;
+- user database entries so names resolve (root, the default user);
+- `/etc/resolv.conf`, `/etc/hosts`, `/etc/localtime` (following the Android
+  time zone) as `generated` rows;
+- the init choice: none (sessions only) or a real init as virtual pid 1
+  (systemd runs unmodified on the emulated cgroup, mount, pid and notify
+  interfaces);
 - environment defaults (PATH, LANG, TERM, `DEBIAN_FRONTEND` for
   non-interactive runs); the Android environment is never passed through;
-- `/etc/localtime` as a `generated` row following the Android time zone;
 - the default user: a normal user with sudo (see 7);
+- the accelerator matching the image's libc, with the version rule (7);
 - the apt hook for the storage check (6).
 
 --------------------------------------------------------------------------
-## 6. Bridge (Android side, Kotlin)
+## 6. Bridge (Android side, Kotlin) and helpers
 
 - DNS servers of the active network -> generated `/etc/resolv.conf`, updated
   on network change.
@@ -306,18 +505,29 @@ What a distribution needs beyond the image, as data:
   installs an apt hook compares apt's own size estimate with the space
   Android can provide and stops with a notice in Ayana if it does not fit; a
   watcher warns when space runs low.
-- Lifecycle: foreground service; first-run guide to the battery optimization
-  exemption and to the developer option "Disable child process restrictions".
+- Memory pressure: the bridge watches available memory against Android's
+  low-memory threshold (and the kernel's pressure file where readable) and
+  triggers snapshots (9). It also shows the container's memory use.
+- Lifecycle: foreground service in each engine process; first-run guide to
+  the battery optimization exemption and to the developer option "Disable
+  child process restrictions".
 - Files: optional "all files access" permission; when granted, shared storage
   is a `passthrough` row (default `/sdcard`). Which folders appear is decided
   by the mount table.
-- Display: graphical programs are in scope (display server in the app, GPU
-  later).
+- Display: a Wayland compositor in the app (X programs through Xwayland).
+  GPU: Vulkan calls forwarded to Android's own Vulkan driver by a helper
+  (works on every device; OpenGL on top through Zink); where the device's
+  GPU kernel driver is reachable from the app and Mesa supports it, Mesa
+  drives it natively (a profile row per GPU family).
+- Audio: a PulseAudio/PipeWire-compatible server in a helper, output and
+  input through AAudio.
+- Desktop integration: clipboard, opening URLs and files (`xdg-open` ->
+  Android intent), notifications (`notify-send` -> Android notification).
 - The bridge's sockets live in app-private storage; no other app can reach
   them.
 - Image download: the bridge fetches layers from the OCI registry (Android's
-  HTTPS stack); a native manager tool (not the resident runtime) extracts
-  them, applying OCI whiteouts and writing ownership into xattrs.
+  HTTPS stack); the image manager helper extracts them, applying OCI
+  whiteouts and writing ownership into xattrs.
 
 --------------------------------------------------------------------------
 ## 7. Product decisions
@@ -325,26 +535,139 @@ What a distribution needs beyond the image, as data:
 - Supported devices: Android 12+ with kernel 5.10+ (needed: `openat2`,
   seccomp tags, `clone3` semantics). No fallback code for older kernels.
 - Images are downloaded on first start from an OCI registry; Debian stable
-  is the default. Any glibc image works on the fast path; musl images work
-  through the translator.
+  is the default. Any image works; images with an accelerated libc use it.
 - An app update stops all container processes (Android behaviour); the user
-  is warned before updating.
+  is warned before updating, and a snapshot is taken first (9).
 - The platform's blocked-syscall list differs per device; it is measured on
   first start (~1 s) and again whenever the Android build fingerprint
-  changes.
+  changes. The same pass measures the address space layout (4.5) and the
+  GPU path (6).
 - Default user in a container: a normal user (uid 1000) with sudo, as on a
   desktop Linux; root is one `sudo -i` away. sudo asks no password by
   default (the Android sandbox is the real boundary); a password can be set.
-- A server listening on the network inside Ayana is reachable by other apps
-  on the phone through localhost, as for any Android app. Ayana shows the
-  user which ports are open.
-- Android can still kill the whole app under memory pressure, even with a
-  foreground service. Running programs are lost; files are not. This is the
-  one limit Ayana does not control.
+- The accelerator's version must never be older than the image's libc; it is
+  rebuilt automatically when the image's libc package is upgraded.
 - glibc is LGPL: the patched glibc's source is published with the project.
 
 --------------------------------------------------------------------------
-## 8. Verified on device
+## 8. Observation surfaces
+
+What a program can inspect, and where each answer comes from. All are
+virtual (principle 11); nothing shows the runtime.
+
+| Surface | Answer |
+|---|---|
+| `/proc/<pid>/maps`, `smaps`, `numa_maps`, `map_files` | generated: runtime range removed, runtime-mapped program files under their virtual paths |
+| `/proc/<pid>/status`, `stat` | generated: virtual numbers, `Seccomp`/`Seccomp_filters` as the program set them, `TracerPid` virtual, signal masks virtual, `NSpid` |
+| `/proc/<pid>/exe`, `cmdline`, `environ`, `comm`, `auxv` | from the runtime's record of the program |
+| `/proc/<pid>/fd`, `fdinfo` | reserved descriptors removed; paths reverse-translated |
+| `/proc/<pid>/limits`, getrlimit | reserved descriptors excluded; virtual `RLIMIT_CPU` |
+| `/proc/<pid>/mountinfo`, `mounts`, `cgroup`, `ns/*`, `root`, `cwd` | from the namespace objects |
+| `/proc/<pid>/task/` | the program's threads (the runtime has none of its own) |
+| `/proc` system files (`stat`, `uptime`, `loadavg`, `meminfo`, `cpuinfo`, `version`, `net/*`, `sys/*`) | generated or passthrough per row |
+| rt_sigaction, sigprocmask, sigpending, sigaltstack | virtual signal state (4.4) |
+| ptrace (strace, gdb, ltrace) | virtual ptrace (4.7) |
+| process_vm_readv of another process | real memory; the runtime range reads as unmapped |
+| getauxval, vDSO | as the kernel would give; virtual vDSO only with a clock offset |
+| `uname`, hostname | UTS namespace |
+| Timing | not virtualized: a trapped syscall is measurably slower (10) |
+
+--------------------------------------------------------------------------
+## 9. Survival: snapshots and restore
+
+Like a saved game: Ayana periodically writes the state of every running
+container process to disk and, after Android has killed the app, loads the
+last save.
+
+- **Who writes**: each process's own runtime, on a runtime-reserved signal.
+  All processes of a container first stop at a barrier, so the snapshot is
+  consistent across the whole container; no ptrace is used.
+- **What is saved**, per process: memory (private mappings by content,
+  shared and file mappings by their backing objects, unlinked files by
+  content), registers of every thread, descriptor table (files by virtual
+  path, offset and flags; pipes, socket pairs and unix sockets between
+  container processes with their unread data; ptys with their terminal
+  session; epoll, inotify, signalfd, timerfd, eventfd sets; listening
+  sockets), signal state, credentials, namespaces, cwd, root, timers,
+  virtual numbers. The shared state file is already on disk.
+- **Incremental**: after the first full snapshot only pages changed since
+  the last one are written. The change-tracking mechanism is chosen per
+  device by measurement: userfaultfd write-protect, soft-dirty bits, or
+  mprotect tracking (probe H).
+- **When**: on memory pressure from the bridge, before an app update, when
+  the app goes to the background, and periodically. The period is a user
+  setting (off, or every few seconds up to every few hours); the bridge
+  shows the cost of the chosen period (snapshot size, pause per snapshot,
+  data written per hour, which matters for flash wear).
+- **Storage**: the last complete snapshot plus one in progress; the switch
+  is atomic, so a kill during writing leaves the previous one intact.
+- **Restore**: an engine recreates the process tree in order (parents before
+  children, sessions and process groups), maps memory, recreates
+  descriptors and threads, and resumes. Real numbers are new; virtual ones
+  are kept (3.3).
+- **Consistency with files**: files on disk keep changing after a snapshot,
+  so a process restored with older memory could disagree with newer files
+  (a database whose file moved on). For every file a process had open for
+  writing, the snapshot records its ctime. A process whose writable files
+  changed after the snapshot is not resumed; it is treated as crashed (the
+  state every program already has to handle), and the user is told which
+  programs were restarted rather than restored.
+- **What cannot come back**: connections to the outside world (closed, as
+  after a network loss; programs reconnect).
+
+--------------------------------------------------------------------------
+## 10. Remaining seams
+
+Exact extent of everything that still differs from Linux. Each is outside
+the container's control or has no emulation that would be correct.
+
+- Android killing the whole app loses the work since the last snapshot.
+- A process restored from a snapshot whose writable files changed is
+  restarted instead (9).
+- A cross-process robust mutex in a program without the accelerator, whose
+  owner is killed by SIGKILL from outside the container, is not recovered;
+  its waiters wait (3.6).
+- A fixed mapping requested inside the runtime's reserved range fails with
+  ENOMEM.
+- Timing: trapped syscalls are slower, which a program can measure.
+- Hardware Android does not give apps (`/dev/kvm`, raw USB without the
+  Android permission flow, kernel modules with real effect) is absent;
+  modules load with virtual success and no effect.
+
+--------------------------------------------------------------------------
+## 11. Emulation of what the kernel lacks
+
+| Missing | Emulation |
+|---|---|
+| `chroot` (killed by platform) | per-process root: the in-root base of the process changes |
+| `unshare`, `setns`, namespace clone flags (user namespaces EINVAL) | virtual namespace objects (3) |
+| robust futex list (`set_robust_list`, killed) | recorded per thread; cleanup on every death path (3.6) |
+| `rseq` (killed) | ENOSYS: pure optimisation, libcs run without it |
+| uid/gid/capability changes (setuid family, setgroups: killed or EPERM) | virtual credentials (3.2) |
+| SysV IPC, POSIX message queues (killed) | files + shared futexes (3.4) |
+| `accept` (killed) | `accept4` with flags 0 |
+| `sethostname`, `setdomainname` | UTS namespace |
+| `clock_settime`, `settimeofday`, `adjtimex` (killed) | virtual clock offset and vDSO (3.4) |
+| `mount`, `umount2`, new mount API (killed) | mount table rows (3.1) |
+| cgroup filesystem | generated cgroup v2 with enforced limits (3.4) |
+| `syslog` (dmesg) | generated, Ayana's own log |
+| kernel modules, kexec, swap, reboot, acct, quotas (killed) | virtual success; reboot/poweroff restart or stop the container |
+| `io_uring_*` (killed) | ENOSYS: libraries fall back to ordinary I/O |
+| `futex_waitv` (killed) | emulated over ordinary futexes |
+| memory policy (`mbind` family), `kcmp`, fanotify, keyrings, `memfd_secret` (killed) | emulated where a program can observe a difference (keyrings, kcmp, fanotify over inotify); neutral success for pure placement hints (mbind) |
+| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented as a regular file with the right link count (stat, lstat, readlink, readdir `d_type`); the store is hidden from listings |
+| Syscalls the platform kills (SIGSYS) | per the syscall table: emulated, or ENOSYS where every program has a fallback |
+| `clone3` | ENOSYS (4.5) |
+| `/proc` entries denied | `generated` backend (8) |
+| binfmt_misc | exec rules table: registered interpreters (qemu-user, box64, wine) are run by the runtime's exec path |
+| FUSE, loop and image mounts | runtime acts as the kernel side (3.1) |
+| netlink route/link, netfilter | synthesized and per-namespace rules (3.5) |
+| raw ICMP | ICMP datagram sockets (3.5) |
+| `PR_SET_PDEATHSIG` | reserved catchable signal (3.6) |
+| `RLIMIT_CPU` hard kill | emulated by the runtime (3.6) |
+
+--------------------------------------------------------------------------
+## 12. Verified on device
 
 | Fact | Result |
 |---|---|
@@ -363,44 +686,61 @@ What a distribution needs beyond the image, as data:
 | shared futex across processes | works |
 | inotify, O_TMPFILE, child subreaper | work |
 | ptrace of own child, process_vm_readv | work |
+| PI futex owner killed by SIGKILL | waiter gets the lock with owner-died set |
+| pidfd_open | reports death |
+| ptrace exit event after SIGKILL | stops, memory readable |
+| what a tracer sees of a trap | entry, fake exit, SIGSYS, `rt_sigreturn`, gate syscall |
+| raising own `oom_score_adj` | allowed |
 | 32-bit ARM programs | run |
 | netlink: bind, RTM_GETLINK | denied; RTM_GETADDR allowed |
-| /proc/stat, /proc/uptime, /proc/net/* | denied |
+| /proc/stat, /proc/uptime, /proc/net/* | denied; /proc/meminfo readable |
 | ICMP datagram socket | allowed; raw: denied |
 | Debian 13 with the prototype | bash, perl, python3 (threads), git over HTTPS, apt update, apt install of 52 packages, dpkg reinstall, ldconfig (static) |
 
-Costs: plain syscall 0.22 us, trapped 0.82 us; getxattr 2.0 us; stat
-1.4 us; process start through the runtime ~1.5 ms.
+Pending verification (probe H in the test app): soft-dirty bits,
+userfaultfd write-protect, mprotect tracking cost, memory pressure sources,
+catchable parent-death signal, cleanup-then-default death, address space
+layout, GPU device nodes. The design picks among the alternatives above by
+these results; it does not depend on any single one.
 
-Known visible seams (work, but show the real layer; full fix is expensive):
-- `strace` and `gdb` inside Ayana work, but show real paths and the
-  runtime's own frames and syscalls. A virtual view would need emulation of
-  ptrace itself.
+Costs on device: plain syscall 0.21 us, trapped 0.96 us; getxattr 2.5 us;
+stat 2.0 us; process start through the runtime ~1.5 ms.
 
 --------------------------------------------------------------------------
-## 8a. Diagnostics and testing
+## 12a. Diagnostics and testing
 
-- Trace mode (environment switch) reports every emulated or platform-blocked
-  syscall once per process.
+- Trace mode (environment switch, not visible to programs) reports every
+  emulated or platform-blocked syscall once per process.
 - Conformance: the same command list runs on a real Linux (CI) and in Ayana;
-  outputs are compared, every difference is a model gap or a documented
-  emulation.
+  outputs are compared, every difference is a model gap or a seam listed in
+  10.
 - The device test app (`android/`, `probe/`) stays: every new kernel
   assumption gets a probe before code depends on it.
 
 --------------------------------------------------------------------------
-## 9. Build order
+## 13. Build order
 
-1. Engine boundary and syscall description tables.
-2. Runtime on the new model (translator entry point): mount table with
-   in-root and beneath-cwd resolution, identity with xattr metadata,
-   continuity rules, SIGSYS virtualization, runtime stacks.
-3. Conformance testing in CI: the same commands on real Linux and in Ayana,
-   outputs compared.
-4. Hard link store, generated `/proc`, `/dev/shm` and SysV, network view.
-5. 32-bit (arm) syscall table.
-6. Bridge in the Kotlin shell; image download; storage checks; onboarding.
-7. glibc accelerator. Its version must never be older than the image's
-   glibc; it is rebuilt automatically when the image's libc6 is upgraded.
-8. `systemctl` compatibility; later full systemd emulation.
-9. Graphics.
+Every step builds on the complete design above; nothing built early is
+replaced later.
+
+1. Engine boundary (5) and the syscall description tables (paths, process
+   numbers, descriptors, address ranges, per architecture).
+2. Runtime core: interception with argument-aware filter, gate, runtime
+   stacks, signal virtualization, continuity (token descriptor, reserved
+   descriptors and address range, shared state file with crash-safe
+   updates).
+3. Namespaces: mount (all backends' interfaces; rootfs, passthrough,
+   generated, directory first), user with xattr metadata and capabilities,
+   pid (identity mapping, process table), UTS, time, IPC.
+4. Death cleanup on all paths (3.6).
+5. Conformance testing in CI against real Linux.
+6. Bridge and engine processes: foreground services, onboarding, DNS,
+   storage, memory pressure, image download and image manager.
+7. Hard link store, generated `/proc` and `/sys`, observation surfaces (8).
+8. Accelerator for glibc, then musl, on the same engine.
+9. 32-bit (arm) build.
+10. Snapshots and restore (9).
+11. Virtual ptrace (4.7).
+12. cgroup v2, nested network namespaces with the userspace stack, overlay,
+    image and FUSE backends; systemd as init.
+13. Display, GPU forwarding, audio, desktop integration.
