@@ -125,7 +125,11 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
 - **UI process**: the shell interface. Holds no container process; Android
   may kill it freely.
 - **Engine processes**: each runs a foreground service and is the parent
-  and child subreaper of the container processes it starts. Engine processes
+  and child subreaper of the container processes it starts. Android
+  processes of an app must be declared in its manifest in advance, so the
+  engines are a fixed pool of declared slots (32; an unused slot costs
+  nothing); a session beyond the pool shares the least loaded engine.
+  Device probe K runs eight at once. Engine processes
   are kept lean (no UI, no libraries beyond the service), so their real
   cost is the private memory of an idle Android process: ~3 MB private,
   ~4 MB proportional (measured; the rest is shared with every app). The
@@ -188,23 +192,27 @@ systemd service sandboxing, browser sandboxes) use the same machinery as
 the container itself.
 
 ### 3.1 Mount namespace
-One table of `virtual prefix -> backend` per mount namespace. Backends:
-- `rootfs`: the image directory; paths resolve **inside** it by the kernel
-  (`openat2(RESOLVE_IN_ROOT)`), so absolute symlinks stay correct and are
-  stored on disk exactly as the image has them.
+One table of `virtual prefix -> backend` per mount namespace. Four kinds
+of backend:
+- `dir`: a directory in app storage, resolved **inside** it by the kernel
+  (`openat2(RESOLVE_IN_ROOT)`), with virtual metadata in xattrs (3.2). The
+  image's root filesystem is one; so are tmpfs mounts, `/dev/shm` and
+  POSIX message queues (the kernel objects they stand for are emulated over
+  their files). Absolute symlinks stay exactly as the image has them.
 - `passthrough`: a real Android path (`/proc` parts that are allowed, `/dev`
-  nodes, `/storage`, `/system`, `/apex`, `/vendor`).
-- `generated`: content produced by Ayana (`/proc` views, `/sys` views,
-  cgroup files, `/etc/resolv.conf` from the bridge, `/etc/localtime`).
-- `directory`: a plain directory standing in for a kernel object
-  (`/dev/shm`, POSIX message queues, tmpfs).
-- `overlay`: a union of directories with whiteouts, resolved by the runtime
-  (container engines inside Ayana, image layers).
-- `image`: a filesystem image file read and written by the runtime acting
-  as the driver (loop mounts, squashfs, ext4 images).
-- `fuse`: a FUSE server inside the container; the runtime is the kernel side
-  of `/dev/fuse`.
-- `bridge`: a folder served through Android APIs (storage access framework).
+  nodes, `/storage`, `/system`, `/apex`, `/vendor`), with per-row behaviour
+  flags (below for shared storage).
+- `generated`: content produced by the runtime (`/proc` views, `/sys` views,
+  cgroup files, `/etc/resolv.conf` from the bridge, `/etc/localtime`),
+  built in bounded arenas.
+- `external`: a filesystem served by another process over the FUSE
+  protocol. Ayana emulates `/dev/fuse`, so a FUSE server inside the
+  container works as on Linux; the same protocol serves image mounts
+  (ext4, squashfs, loop devices) and overlays through FUSE servers shipped
+  with Ayana and run as separate processes (an ext4 or squashfs driver
+  needs heap, caches and a single owner, which the in-process runtime
+  cannot have), and folders reached through Android's storage access
+  framework, served by the bridge.
 
 Shared storage (`/sdcard`) is a FUSE filesystem on Android: no xattrs, no
 symlinks, no real permissions, case-insensitive names. Its `passthrough`
@@ -294,10 +302,14 @@ time and are shared through the shared state file.
   runtime-supplied vDSO image that calls the real one and adds the offset;
   with offset zero the real vDSO is used (zero cost).
 - cgroup v2: a generated filesystem with the full interface. Membership is
-  virtual. Limits are enforced by the runtime: `pids.max` at fork,
-  `memory.max` by accounting resident memory of the members and emulating
-  the cgroup OOM kill, `cpu.weight`/`cpu.max` through priorities and
-  throttling of the members, `cgroup.freeze` and `cgroup.kill` directly.
+  virtual. `pids.max` is enforced by the runtime at fork. Everything that
+  must act on a process that makes no syscalls (a busy loop, a program
+  filling memory it already has) is enforced from outside by the keeper
+  (2.2): `memory.max` by watching the members' resident memory and
+  emulating the cgroup OOM kill, `cpu.max` by freezing members for the
+  rest of each period with the same invisible ptrace freeze as snapshots
+  (9), `cpu.weight` through priorities, `cgroup.freeze` and `cgroup.kill`
+  directly.
 
 ### 3.5 Network namespace
 - The first namespace shares the app's network (as Docker's host network).
@@ -349,6 +361,13 @@ killer), when no code of the victim runs.
   rule is eager on purpose: a robust mutex in a shared file outlives its
   holder, and Linux marks it owner-died at the holder's death even if no
   other process has the file open yet.
+- **Tracing ends at exec** unless the process holds `SEM_UNDO` entries.
+  `execve` releases every shared mapping, SysV attachment and message
+  queue registration; only semaphore undo values survive it. Linux also
+  walks the robust list at exec, and so does the runtime (every exec goes
+  through it) before the new program starts. Without this rule one shared
+  mapping in a long-lived parent (a package manager, an init) would trace
+  every program it starts, for nothing.
 - **Every death of a traced process stops at exit with its memory still
   readable**, SIGKILL included (verified on the device), also when the
   engine that started it was killed with it. The keeper walks
@@ -396,14 +415,30 @@ token never appears in them (4.5).
   need the engine. Traps carry a tag in `SECCOMP_RET_DATA`; the newest
   filter's data wins (verified), so the runtime's tags are reliable even for
   syscalls the platform also traps.
-- **One rule for every process and architecture**: the filter allows
-  syscalls from the gate and traps every other one. The engine therefore
-  sees every syscall a program makes and decides per syscall what it
-  needs; there is no list of exceptions in the filter. Each trap also
-  teaches the engine a syscall site, which is then patched (4.8), so after
-  the first runs almost nothing traps. What cannot be patched (32-bit Thumb
-  code, JIT output, the vDSO's fallback syscalls) keeps trapping: slower,
-  never less exact.
+- **The filter is generated from the syscall description table** (the
+  table that says which argument of which syscall is a path, a process
+  number, a descriptor; principle 7), the same for every process and
+  architecture. It traps exactly the syscalls the engine handles and lets
+  everything else (read, write, brk, ordinary mmap and futex, close of
+  program descriptors) go straight to the kernel at native speed. For the
+  few syscalls that are sometimes the engine's and sometimes not, it
+  checks arguments: `close`/`dup2`/`dup3`/`fcntl(F_DUPFD)` only on the
+  runtime's reserved descriptors; `mmap`/`mprotect` with `MAP_SHARED` or
+  `PROT_EXEC`, or touching the runtime's range; `munmap`/`mremap`/`madvise`
+  on the runtime's range; `futex` waits and PI operations. There is no
+  hand-written list: adding a syscall to the engine is adding a table row.
+- **A process-wide extra filter, only where needed.** Sockets with a
+  timeout (`SO_RCVTIMEO`/`SO_SNDTIMEO`) are the one case where a call the
+  engine does not otherwise handle is changed by a snapshot freeze (it
+  returns EINTR afterwards, verified on a host). When a program sets such a
+  timeout (setsockopt is trapped), the runtime keeps the timeout itself
+  instead of giving it to the kernel and adds to that process, for all its
+  threads at once (`SECCOMP_FILTER_FLAG_TSYNC`, verified on a host), a
+  small filter that traps its socket reads and writes; the engine performs
+  them with the remaining time. Other processes are untouched.
+- Each trap also teaches the engine a syscall site, which is then patched
+  (4.8), so the syscalls the engine handles stop trapping after their
+  first use.
 - The runtime's own syscalls go through one **gate** in the runtime's
   address range; the filter allows syscalls whose instruction pointer is
   the gate.
@@ -448,6 +483,16 @@ token never appears in them (4.5).
   restart class). Without this, glibc's thread cancellation (which checks
   that the interrupted address lies in its own syscall code) would miss
   cancellations, and handlers would see the runtime.
+- **The runtime is left completely before a program handler runs.** A
+  handler may never return: bash, python, perl and glibc's thread
+  cancellation jump out of handlers (`siglongjmp`, unwinding). So the
+  trampoline unwinds the runtime's stack and clears every "inside the
+  runtime" mark first; the program's handler runs as if the signal had
+  arrived at the syscall instruction. What a restart needs (the original
+  arguments and, for waits, the deadline) is kept in the thread's slot and
+  is simply overwritten by the next entry; if the handler returns, the
+  syscall is restarted from there, and if it jumps away, nothing is left
+  behind.
 - The program's view of every signal disposition is virtual: the runtime's
   SIGSYS handler and the trampolines are invisible to `rt_sigaction`
   queries, to `sigaltstack` queries and to `/proc/<pid>/status` (SigCgt,
@@ -519,8 +564,23 @@ token never appears in them (4.5).
 
 ### 4.6 Path resolution
 All cases are resolved by the kernel; the runtime only steps in when the
-kernel says the path leaves its start point.
-1. Absolute path, first component matches a non-`rootfs` row -> that backend.
+kernel says the path leaves its start point or enters another backend.
+
+**Mount points are tripwires.** A mount inside a `dir` backend (`/proc`,
+`/sys`, `/dev`, `/sdcard`, a tmpfs, a mount made by a program) must be
+noticed however a path reaches it: absolute, relative, through `..`, or
+through a symlink such as `/etc/mtab -> /proc/self/mounts`. So the mount
+point inside the directory is a real directory with mode 0000; for a
+mount on a single file (`/etc/resolv.conf`) the file's name is a symlink
+to a mode-0000 directory under `/.ayana`. The app has no capability that
+overrides permissions, so the kernel stops any resolution there with
+EACCES. Ordinary directories and files never cause EACCES: their real mode
+always gives the app full access (the program's modes live in xattrs,
+3.2). On EACCES the runtime finds the tripwire (walking the path only in
+this rare case) and continues in the mounted backend. A stat or lstat of
+the mount point itself is recognised by its tripwire form and answered by
+the backend. Resolution through ordinary paths costs nothing extra.
+1. Absolute path, first component matches a row of another backend than the root `dir` -> that backend.
 2. Other absolute path -> `openat2(rootfd, path, RESOLVE_IN_ROOT)` for the
    parent (or the object itself), then the `*at()` operation on the last
    component.
@@ -536,6 +596,9 @@ kernel says the path leaves its start point.
 5. Outbound paths: `getcwd`, `/proc/self/fd/*`, `mountinfo` by exact reverse
    translation; `/proc/self/exe` and `/proc/<pid>/cmdline` from the runtime's
    record (the real ones show the runtime binary).
+6. A current directory inside a `generated` or `external` backend has no
+   real directory behind it; the runtime records it (the one case where
+   the current directory is a record, not the kernel's).
 Measured: in-root resolution is not slower than opening the long real path
 (4.5 us vs 4.7 us on device).
 
@@ -566,55 +629,67 @@ The cost exists only while a process is being debugged.
 
 ### 4.8 Patched syscall sites (the accelerator)
 On arm64 every instruction is 4 bytes and a syscall is one fixed
-instruction (`svc #0`). A syscall site in file-backed code is replaced by a
-plain branch (not a call, so no register changes) to a small stub for that
-site, so the syscall reaches the engine without a trap.
+instruction (`svc #0`). A site whose syscall the engine handles is replaced
+by a plain branch to a small stub, so the syscall reaches the engine without
+a trap. Sites of syscalls the engine does not handle are never touched:
+they go straight to the kernel (4.2).
 
 **Only sites proven to be code are patched (learned patching).** A word
 equal to `svc #0` inside a code section is not necessarily an instruction:
 hand-written assembly can keep constants in code (the Debian survey found
 six such words in executable segments, outside code sections). So sites
-are never guessed from the file. In a 64-bit process every syscall that
-does not come from the gate traps (4.2); the trap reports the exact address
-of an executed `svc`, which proves it is code. The engine then:
+are never guessed from the file. A trap reports the exact address of an
+executed `svc`, which proves it is code. The engine then:
 - records the site for that library build in Ayana's code cache (a build is
   identified by a hash of its content, looked up by the file's device,
   inode, ctime and size, so a library replaced by apt is never confused
   with the old one);
-- patches it in the running process: the page is replaced, at the same
-  address, by an anonymous copy carrying the patch, made executable after
-  writing (a written file-backed page may not become executable, verified;
-  an anonymous one may). Replacing a page is atomic for other threads, and
-  arm64 allows a `svc` to be changed to a branch while other cores may
-  execute it.
+- patches it in the running process without disturbing other threads that
+  may be executing the same page: a patched copy of the page is prepared
+  at another address, made executable there (an anonymous page may become
+  executable after writing; a written file-backed page may not, verified),
+  the instruction cache is synchronised, and only then is the copy moved
+  over the original page in one call (`mremap` with `MREMAP_FIXED`).
+  Verified on a host with a second thread executing the page throughout
+  2000 swaps; device probe K.
 Processes started later map the library from a read-only cache file in
 which all learned sites are already patched, regenerated when new sites
 are learned; it is shared by all processes and costs no memory per process.
-Each site traps once per container (libc has about 400), then never again.
-Files on disk stay byte-identical to their packages.
+Each site traps once per container, then never again. Files on disk stay
+byte-identical to their packages.
 
-Stubs:
-- **Engine stubs** for syscalls the engine handles (paths, identities,
-  waits, memory mappings, process creation, signals): switch to the
-  runtime stack, call the engine, branch back to the instruction after the
-  site.
-- **Pass-through stubs** for syscalls the engine does not change (read,
-  write and the like): read the process's freeze counter, perform the
-  syscall through the gate, branch back. If it returned EINTR, no program
-  signal was delivered and the freeze counter changed, the interruption was
-  the engine's own freeze (9) and the syscall is repeated; any other EINTR
-  (a program signal, or job control stopping the process, which Linux also
-  reports) goes to the program. A few nanoseconds; this makes even socket
-  calls with timeouts exact around snapshots.
-- A site's class follows from its syscall number; a site whose number
-  differs between calls (the generic `syscall()` function) gets an engine
-  stub, which dispatches by number.
+**Where stubs live.** A branch stores a distance, not an address, so for
+one cache file to serve every process the distance from each site to its
+stub must be the same everywhere. The stubs are therefore part of the
+cache file itself, after the library's code, and are mapped together with
+it as one span (the engine handles the library's address reservation and
+extends it). For an executable linked at a fixed low address (static Go
+programs and other non-PIE binaries at 0x400000, whose heap grows right
+after them) the stub block is mapped just below the executable instead
+(device probe K checks that this space is free).
+
+**The stub contract.** A syscall may change no register except x0, and the
+runtime is billions of bytes away, beyond a branch's reach (128 MB), so the
+stub needs a few registers to get there. Linux on arm64 has no red zone
+below the stack pointer, so the stub first moves the stack pointer down by
+32 bytes, stores x16, x17 and x30 there, loads the engine's entry address
+from the stub block, calls it, restores the three registers and the stack
+pointer, and branches back to the instruction after the site. The engine
+switches to the runtime stack at once. The trampoline (4.4) knows the
+stub's layout: a signal that arrives inside a stub is shown at the site
+with the program's registers taken back from the 32 bytes. If the stack
+pointer is unusable (a program entering a syscall with a broken stack), the
+store faults inside the stub; the runtime recognises the address and
+performs the syscall through the trap path, so the program sees exactly
+what a real syscall would do.
 
 Rules:
-- Stubs must be within branch range (128 MB) of their sites: the stub area
-  is reserved together with the library's own address reservation (the
-  engine handles every mapping call) and lies right after it. The engine
-  refuses mappings over a stub area, as it does for the runtime range.
+- The engine refuses mappings over a stub block, as it does for the runtime
+  range.
+- A site whose syscall number differs between calls (the generic
+  `syscall()` function) is patched when it carries an engine syscall; its
+  stub dispatches by number, and numbers the engine does not handle are
+  performed directly.
 - A thread inside a stub is inside the runtime: signal frames (4.4),
   snapshots (9) and debuggers (4.7) see it at its site.
 - Reads of code through ptrace or `/proc/<pid>/mem` show the original
@@ -625,11 +700,10 @@ Rules:
   way (a branch reaches 32 MB). Sites in Thumb code are not: a Thumb `svc`
   is 2 bytes and a branch that reaches a stub is 4, and widening it would
   overwrite the neighbouring instruction, which another branch may target.
-  Thumb sites trap every time; Debian's 32-bit libraries are mostly Thumb,
-  so 32-bit programs (rare, and absent on newer phones without 32-bit
-  support) pay ~1 us per syscall.
+  Thumb sites of engine syscalls trap every time (~1 us); their reads and
+  writes run at native speed like everyone's.
 - Code with no file behind it (JIT output) and the vDSO's rare fallback
-  syscalls are not patched; they trap each time.
+  syscalls are not patched; their engine syscalls trap each time.
 Survey of the Debian 13 image: only 4 of 655 aarch64 ELF files contain
 syscall instructions in code (libc 411 sites, ld.so 52, static `ldconfig`
 122, `sqv` 1); everything else calls libc.
@@ -783,13 +857,13 @@ last save.
 
 - **Freezing**: the keeper stops every thread of the container's processes
   with `PTRACE_INTERRUPT` (after `PTRACE_SEIZE` for processes it does not
-  already trace, 3.6) and increments each process's freeze counter (4.8),
-  reads registers and memory from outside (`process_vm_readv`,
+  already trace, 3.6), reads registers and memory from outside (`process_vm_readv`,
   `pidfd_getfd` for descriptors) and resumes them (detaching from those it
   attached only for the snapshot). One tracer stops all of them, so the
   snapshot is consistent across the whole container and all its engines.
-  A catchable signal is not used: a handler running in the program makes `poll`, `select`, `epoll_wait`, `nanosleep`
-  and others return EINTR, which the program would see.
+  A catchable signal is not used: a handler running in the program makes
+  `poll`, `select`, `epoll_wait`, `nanosleep` and others return EINTR,
+  which the program would see.
 - **Exactness of a stop**: a ptrace stop runs no program code, and most
   sleeping syscalls continue transparently afterwards (`nanosleep`,
   verified on the device). Some do not: `epoll_wait` returns EINTR, and
@@ -803,8 +877,9 @@ last save.
   continues with the remaining time, invisibly; when a program signal did,
   the kernel's rules apply (4.4). The same knowledge makes a wait exact
   after a restore. Waits reach the engine through patched sites (4.8)
-  without a trap; reads and writes on sockets with timeouts are made exact
-  by the pass-through stubs.
+  without a trap. Reads and writes without a timeout continue
+  transparently after a stop (pipes and sockets, verified on a host);
+  sockets with a timeout are handled by the engine (4.2).
 - **What is saved**, per process: memory (private mappings by content,
   shared and file mappings by their backing objects, unlinked files by
   content), registers of every thread, descriptor table (files by virtual
@@ -906,7 +981,7 @@ the container's control or has no emulation that would be correct.
 - A process restored from a snapshot whose writable files changed is
   restarted instead (9).
 - A fixed mapping requested inside the runtime's reserved range, or over a
-  stub area (4.8), fails with ENOMEM.
+  stub block (4.8), fails with ENOMEM.
 - If Android kills the keeper and, in the same moment, a process that
   shares a robust mutex or semaphore with others dies from outside (or the
   keeper dies together with an engine), that death is not cleaned up. A
@@ -946,7 +1021,7 @@ the container's control or has no emulation that would be correct.
 | `clone3` | ENOSYS (4.5) |
 | `/proc` entries denied | `generated` backend (8) |
 | binfmt_misc | exec rules table: registered interpreters (qemu-user, box64, wine) are run by the runtime's exec path |
-| FUSE, loop and image mounts | runtime acts as the kernel side (3.1) |
+| FUSE, loop and image mounts | `external` backend: the FUSE protocol, served by FUSE servers in the container or shipped with Ayana (3.1) |
 | netlink route/link, netfilter | synthesized and per-namespace rules (3.5) |
 | raw ICMP | ICMP datagram sockets (3.5) |
 
@@ -999,6 +1074,15 @@ instead of ~1.50 ms; `pidfd_getfd` works; an executable linked at
 0x7f00000000 ran 20 of 20 times; in a 32-bit process every candidate fixed
 address is free (stack near 0xffb0..., mappings below 0xf780...).
 
+Third review, verified on a host, device probe K pending: a code page
+replaced 2000 times by `mremap` while another thread executes it (no
+crash, the thread sees the patched code); a filter added to all threads
+at once (TSYNC); under a ptrace freeze, pipe and socket reads without a
+timeout continue, a socket read with `SO_RCVTIMEO` returns EINTR; a free
+pocket below 0x400000 (`mmap_min_addr` 4096 on the host). The mode-0000
+tripwire cannot be checked on the host (the test runs as root there, which
+overrides permissions); on the device the app has no such power.
+
 Learned patching and the keeper, verified on the device: a page of
 file-backed code replaced at the same address by a patched anonymous copy
 runs the patched code; a process of another Android process of the app
@@ -1034,11 +1118,13 @@ Every step builds on the complete design above; nothing built early is
 replaced later.
 
 1. Engine boundary (5) and the syscall description tables (paths, process
-   numbers, descriptors, address ranges, per architecture).
-2. Runtime core: interception with argument-aware filter, gate, runtime
-   stacks, signal virtualization, continuity (token descriptor, reserved
-   descriptors and address range, shared state file with crash-safe
-   updates).
+   numbers, descriptors, address ranges, per architecture), from which the
+   filter is generated.
+2. Runtime core: interception, gate, runtime stacks, signal virtualization
+   (including leaving the runtime before handlers, tested with
+   `siglongjmp` and thread cancellation), continuity (token descriptor,
+   reserved descriptors and address range, shared state file with
+   crash-safe updates).
 3. Namespaces: mount (all backends' interfaces; rootfs, passthrough,
    generated, directory first), user with xattr metadata and capabilities,
    pid (identity mapping, process table), UTS, time, IPC.

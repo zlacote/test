@@ -69,13 +69,12 @@ time.
 
 **B3. One engine, two entry points: the translator (seccomp) and patched
 syscall sites in memory (the accelerator) [principle 9, 4.8].** The author
-judged a translator-only base too slow. When the runtime maps a file's
-code it maps a copy in which each syscall instruction branches to a stub:
-engine stubs for the syscalls the engine handles, pass-through stubs for
-the rest. Every syscall in file-backed code then reaches the engine for
-tens of nanoseconds instead of a 0.7 us trap. The translator stays the
-reference and covers what cannot be patched (32-bit Thumb code, code
-generated at run time, files without section headers). Both call the same
+judged a translator-only base too slow. Each site of a syscall the engine
+handles is replaced by a branch to a stub, so the syscall reaches the
+engine for tens of nanoseconds instead of a 0.7 us trap; sites of other
+syscalls are never touched (they are not trapped at all, B12). The
+translator stays the reference and covers what cannot be patched (32-bit
+Thumb code, code generated at run time). Both call the same
 engine, so there is one truth. Proposed in an outside review; the author
 had asked why one part (a rebuilt libc) could update while the other (the
 image's libc) had not, though they must go together - patching in memory
@@ -87,17 +86,21 @@ sit in executable segments outside code sections (libstdc++, libapt-pkg,
 sqv). Since a code section can also hold constants (hand-written
 assembly), sites are never guessed from the file: a site is patched only
 after it has executed, which the trap proves with its exact address
-(learned patching). In a 64-bit process every syscall not from the gate
-traps, so every site is learned the first time it runs (once per
-container; libc has about 400), patched at once in the running process (an
-anonymous copy of the page at the same address, because a written
-file-backed page may not become executable, verified) and included in the
-read-only cache file that later processes map. arm64 permits changing a
-`svc` into a branch while other cores execute it. Branches, not calls, so
-no register changes.
-Pass-through stubs repeat a syscall interrupted by the engine's own freeze
-(detected by a freeze counter), which makes socket timeouts exact around
-snapshots for a few nanoseconds.
+(learned patching). Every site of a trapped syscall is learned the first
+time it runs (once per container) and included in the read-only cache
+file that later processes map. In the running process the page is
+replaced without disturbing threads that execute it: the patched copy is
+prepared and made executable at another address (an anonymous page may
+become executable after writing; a written file-backed page may not,
+verified), then moved over the original in one `mremap` (verified on a
+host with a second thread executing the page during 2000 swaps). Stubs
+are part of the cache file, after the library's code, so the branch
+distance is the same in every process; for executables fixed at a low
+address they sit just below them. The stub moves the stack pointer down 32
+bytes (arm64 has no red zone), saves the three registers it needs, calls
+the engine and restores them; the trampoline (4.4) can undo it for a
+signal arriving inside the stub, and a broken stack pointer falls back to
+the trap path.
 *Rejected:* a rebuilt glibc calling the engine (the earlier accelerator) -
 needs a build per distribution and version, has a window after every libc
 update, leaves a libc on disk that differs from its package (`dpkg
@@ -107,8 +110,17 @@ trap, which patching achieves; a rebuilt glibc saves only nanoseconds more,
 removes no other class of errors (glibc reaches the kernel only through
 syscalls and the vDSO), and D2's benefit is covered more widely by D1;
 which libc an image has does not change the speed, and nothing would be
-per phone; patching only the sites the engine needs - pass-through stubs
-cost nanoseconds and close the socket-timeout seam; patching 32-bit Thumb
+per phone; patching every syscall site with pass-through stubs for the
+syscalls the engine does not handle (the previous version) - they existed
+only to cover socket timeouts around snapshots, needed register juggling
+and a freeze counter on every read and write, and B12 covers that case
+exactly; replacing a live page by mapping an empty page first and filling
+it (the previous wording) - another thread executing that page would
+crash in between; placing all patched libraries in one window next to the
+runtime so stubs are unnecessary (proposed and then withdrawn in an
+outside review) - fixed-address executables such as static Go programs
+cannot move there, and a shared cache file would need a permanent slot per
+library build in a window that can fill up; patching 32-bit Thumb
 code - its 2-byte branch cannot reach a stub; finding sites by scanning
 files (the first version of this decision, even restricted to code
 sections) - a constant in code that equals `svc #0` would be corrupted, so
@@ -155,21 +167,37 @@ fail in testing.
 **B11. The native library path is never stored or passed through the
 environment [2.3].** It contains '=' and changes on every app update.
 
-**B12. One filter rule: allow the gate, trap everything else, in every
-process and architecture [4.2].** With learned patching (B3) a trap is
-paid once per site, so trapping everything costs nothing in the steady
-state, and the engine sees every syscall. History: the filter first
-listed which syscalls to trap and inspected arguments to keep `close`,
-`mmap` and `futex` untrapped; then 64-bit moved to "trap everything" and
-32-bit kept the list. The author saw the leftover list as a hole: two
-mechanisms, and syscalls the engine never sees in 32-bit programs (socket
-timeouts around snapshots stayed inexact there). *Rejected:* keeping the
-selective filter for 32-bit - a second mechanism and a seam, to save ~1 us
-per syscall in programs that are rare and absent on newer phones.
+**B12. The filter is generated from the syscall table: it traps what the
+engine handles and nothing else; a process that sets socket timeouts gets
+a small extra filter on all its threads [4.2].** Native speed for the
+80-90% of syscalls the engine never needs (read, write, brk, ordinary mmap
+and futex), in every architecture, including 32-bit Thumb code that cannot
+be patched. Not a hand-written list: the table that describes syscall
+arguments (needed in any design) decides what is trapped. The one case
+where an untrapped call is changed by Ayana's own actions, a socket read
+or write with a timeout interrupted by a snapshot freeze (verified: EINTR),
+is handled exactly: the runtime keeps such timeouts itself and adds a
+TSYNC filter (verified on a host) that routes that process's socket I/O to
+the engine.
+History: first a selective list with argument checks; then "trap
+everything, patch everything" for 64-bit with the list left for 32-bit,
+which the author rightly called a hole (two mechanisms; 32-bit sockets
+inexact around snapshots); then "trap everything" everywhere, with
+pass-through stubs for read/write. An outside review showed that the
+pass-through stubs existed only to cover socket timeouts, cost register
+juggling and a freeze counter on every read and write, and slowed 32-bit
+programs fourfold; the extra filter covers the same case exactly for the
+few processes that need it.
+*Rejected:* trapping everything - every read and write of unpatchable code
+pays a trap, and pass-through stubs were needed; restarting an interrupted
+timed socket call (the pass-through stub's way) - the kernel restarts the
+timeout from zero, so a 5 s timeout could last 9 s; a hand-maintained list
+of trapped syscalls - drifts from the engine.
 
 **B17. 32-bit ARM sites are patched where the instruction set allows it
 [4.8].** The trap reports whether a `svc` ran in A32 or Thumb state. A32
-sites are 4 bytes and are patched like arm64. *Rejected:* patching Thumb
+sites are 4 bytes and are patched like arm64. Thumb sites of engine
+syscalls keep trapping; their other syscalls are untrapped (B12). *Rejected:* patching Thumb
 sites by widening the 2-byte `svc` into a 4-byte branch - it overwrites the
 neighbouring instruction, and a branch elsewhere may target it, which a
 trap cannot rule out.
@@ -288,7 +316,40 @@ pidfiles, waiting parents and saved numbers break.
 
 **C10. Every namespace kind, including cgroup v2 with enforced limits
 [3.4].** Container engines and systemd need cgroups; accepting limits
-without enforcing them would be a silent refusal.
+without enforcing them would be a silent refusal. Limits on memory and CPU
+are enforced by the keeper from outside: a busy loop or a program filling
+memory it already has makes no syscalls, so the in-process runtime would
+never get control (found in an outside review). CPU throttling uses the
+same invisible freeze as snapshots. *Rejected:* enforcement by the runtime
+inside the process; throttling with SIGSTOP/SIGCONT - visible (EINTR, job
+control state).
+
+**C19. Mount points inside a directory backend are permission tripwires
+[4.6].** A path can reach a mount through a symlink (`/etc/mtab ->
+/proc/self/mounts`), `..` or a relative path; checking only the first
+component of absolute paths (the earlier rule) would let the kernel
+resolve into the empty directory under the mount, and a single mounted
+file (`/etc/resolv.conf`) would be read from the image. A mount point is a
+mode-0000 directory (for a file, a symlink to one under `/.ayana`); the app
+cannot bypass permissions, so every route stops there with EACCES, and
+real modes always give the app full access elsewhere (program modes live
+in xattrs), so EACCES means a tripwire. Ordinary paths cost nothing.
+Proposed in an outside review. *Rejected:* resolving every path component
+by component in the runtime - slow, and racy against concurrent renames;
+checking the mount table on every path - still misses symlink routes.
+
+**C20. Four backend kinds: dir, passthrough, generated, external (FUSE
+protocol) [3.1].** Eight kinds had duplicates: root filesystem and tmpfs
+are the same thing (a directory resolved in-root), and image, FUSE and
+storage-framework mounts are all "a filesystem served by another process".
+The engine runs without heap in signal handlers (5), so it cannot be an
+ext4 or squashfs driver, and two processes driving one image would corrupt
+it; a separate FUSE server has memory and a single owner. Overlay also
+needs unbounded memory (merging directory listings) and moves to a FUSE
+server (as rootless podman already does). Proposed in an outside review;
+overlay's move is an addition here. *Rejected:* drivers inside the runtime -
+conflicts with 5; one-off protocols per kind - FUSE already exists and
+programs inside the container speak it.
 
 **C11. Time offset through a runtime vDSO, only when the offset is not
 zero [3.4].** The vDSO reads the clock without a syscall, so trapping alone
@@ -341,7 +402,12 @@ exit stops and can clean up for processes in other engines that shared
 state with them (separate engines per session are the default, E3). The
 attach is eager, at the first shared writable mapping: a robust mutex in a
 file outlives its holder, and Linux marks it at the holder's death even if
-nobody else has the file open yet. Non-descendant tracing between the
+nobody else has the file open yet. Tracing ends at exec unless the
+process holds semaphore undo values: exec releases every shared mapping,
+attachment and queue registration (Linux walks the robust list at exec,
+and so does the runtime). Without this, one shared mapping in a package
+manager or an init would put every program it starts under tracing (found
+in an outside review). Non-descendant tracing between the
 app's processes was verified on the device. Tracing is attached without
 `PTRACE_O_EXITKILL`, so the keeper's own death kills nothing; engines watch
 it and one of them takes over at once. *Rejected:* tracing by each engine
@@ -414,10 +480,18 @@ dying app process together with its child processes; container processes
 must not be children of the UI. No downside found.
 
 **E3. Engine grouping is a user setting: one per session (default) or
-shared (with a warning) [2.2].** The author asked for a choice. The default
-was first "shared", on a guess of 10-20 MB per engine; the measurement gave
-~3 MB private (~4 MB proportional), so separate engines cost almost nothing
-and became the default. Engines are kept lean (no UI, no extra libraries).
+shared (with a warning) [2.2]; engines are a fixed pool of 32 declared
+slots.** The author asked for a choice. The default was first "shared", on
+a guess of 10-20 MB per engine; the measurement gave ~3 MB private (~4 MB
+proportional), so separate engines cost almost nothing and became the
+default. Engines are kept lean (no UI, no extra libraries). Android
+processes of an app must be declared in its manifest, so the pool is fixed;
+unused slots cost nothing, and a session beyond the pool shares the least
+loaded engine. *Rejected:* a downloadable extension for more slots (asked
+by the author) - another APK gets another uid, so it could not reach the
+container's files or be traced by the keeper, and shared uids are no
+longer allowed for new apps; a fixed pool declared in one APK costs only a
+few lines of manifest.
 
 **E4. Snapshots: the keeper freezes the processes with ptrace for the
 duration of the snapshot and reads them from outside [9].** The earlier
@@ -431,10 +505,12 @@ signals), while `nanosleep` and `poll` continue exactly. So blocking waits
 are performed by the engine, which knows their deadlines and continues
 them after its own stops, and after a restore. B1 does not apply: the
 tracer is attached only for the milliseconds of a snapshot (or is the
-keeper already, D1). Sockets with timeouts are covered by pass-through
-stubs, which repeat a syscall interrupted by the freeze for a few
-nanoseconds (B3). *Rejected:* a catchable signal; a ptrace stop alone,
-claimed to be invisible (the measurement shows otherwise).
+keeper already, D1). Reads and writes without a timeout continue
+transparently after a stop (verified on a host); sockets with timeouts are
+handled by the engine through a per-process extra filter (B12).
+*Rejected:* a catchable signal; a ptrace stop alone, claimed to be
+invisible (the measurement shows otherwise); repeating an interrupted
+timed socket call - restarts the kernel's timeout from zero.
 
 **E5. Snapshots by activity: after a wave of activity settles, at once
 when the app goes to the background, on memory pressure, and by a safety
@@ -517,6 +593,13 @@ they set.
 **F4. Timing is not virtualized [execution-model 10].** No correct
 emulation exists; it is the one way a program can tell.
 
+**F6. The runtime is left completely before a program's signal handler
+runs [4.4].** Handlers may jump out instead of returning (bash and python
+on Ctrl-C, glibc thread cancellation). If the runtime kept state on its
+stack across the handler, each such jump would leak it until the runtime
+stack overflowed. Restart data lives in a per-thread slot that the next
+entry overwrites. Found in an outside review.
+
 **F5. Signal frames are built as the kernel would build them; every
 handler goes through a runtime trampoline [4.4].** A signal can arrive
 while a thread is inside the runtime (during a blocking syscall the engine
@@ -567,7 +650,8 @@ cache quota (D4).
 **G8. Shared storage through the optional "all files access" permission
 as one mount row [6].** The author found per-folder access ("each program
 its own") inconvenient. *Rejected:* storage access framework per folder as
-the default (it stays available as the `bridge` backend).
+the default (it stays available as an `external` mount served by the
+bridge).
 
 **G9. Display: Wayland compositor with Xwayland; GPU through Vulkan
 forwarding to Android's driver everywhere and native Mesa where the kernel
@@ -618,3 +702,8 @@ for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
 
 - Store-policy acceptance of `specialUse` for distribution through Google
   Play is unknown until submission; other stores have no such review.
+- Whether snapshots (9) ship in the first release. The author is unsure:
+  the feature is unique and very useful, and it is the most complex part.
+  The design keeps it (its foundation costs on steps 1-9 are only engine-
+  performed waits and the record of files opened for writing); the decision
+  is taken once steps 1-8 run on the phone and real kill rates are known.
