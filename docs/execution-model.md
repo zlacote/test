@@ -4,6 +4,9 @@ Status: design complete, foundation verified on device, implementation not
 started (the code in `launcher/` and `probe/` is a prototype and a test
 harness, not the product). This document supersedes the v1 "Full Execution
 Model". It is the single source of truth for how Ayana runs Linux programs.
+The reasons behind every decision, and the alternatives that were
+considered and rejected, are in `decisions.md`; read it before proposing a
+change, so a rejected idea is not brought back without new facts.
 
 The whole design is decided up front. Section 11 is the order of building,
 not a list of postponed decisions: no part is a temporary stand-in that a
@@ -105,7 +108,16 @@ The Android app never knows the container's file layout. The resident
 runtime stays small and freestanding: anything that needs TLS, large
 libraries or Android APIs is a helper or the bridge, not the runtime.
 
-### 2.1 Android processes (failure domains)
+### 2.1 Components and languages
+| Component | Language | Why |
+|---|---|---|
+| Engine (5): all emulation logic, namespaces, tables, death cleanup, snapshot format | C now; Reca when its core is ready | the large, logic-heavy part; behind a fixed C ABI, so it can be rewritten without touching anything else |
+| Runtime shell: ELF loader, gate, SIGSYS entry and stack switch, filter installation | C and a few lines of assembly | runs before anything else exists, must be tiny and freestanding; stays C whatever the engine is written in |
+| Accelerator | patched libc (C) | it is the libc; it only calls the engine |
+| Bridge | Kotlin | part of the existing Kotlin/Compose shell; needs Android APIs |
+| Helpers (image manager, network stack, display, audio, GPU forwarding) | native, any language without a heavy runtime | separate processes, not resident in programs |
+
+### 2.2 Android processes (failure domains)
 - **UI process**: the shell interface. Holds no container process; Android
   may kill it freely.
 - **Engine processes**: each runs a foreground service and is the parent and
@@ -126,7 +138,7 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
 - Terminal scrollback and session metadata are kept by the bridge on disk,
   so a restored session shows its history.
 
-### 2.2 On disk
+### 2.3 On disk
 ```
 files/
   containers/<name>/rootfs/        image content, symlinks exactly as shipped
