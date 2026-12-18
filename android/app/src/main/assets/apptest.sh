@@ -5,6 +5,7 @@
 RUN="$LIB/libayanarun.so"
 PROBE="$LIB/libayanaprobe.so"
 TRUEBIN="$LIB/libayanatrue.so"
+FOUND="$LIB/libayanafound.so"
 LD="$R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 LP="$R/usr/lib/aarch64-linux-gnu"
 # The lib dir path contains "=" (/data/app/~~xxx==/...), which env(1) would
@@ -12,7 +13,7 @@ LP="$R/usr/lib/aarch64-linux-gnu"
 # exec through it is still an exec of the file in the lib dir.
 RUNL="$TMPDIR/ayana-run"
 ln -sf "$RUN" "$RUNL"
-export RUN RUNL PROBE TRUEBIN LD LP R
+export RUN RUNL PROBE TRUEBIN FOUND LD LP R
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -29,6 +30,10 @@ BENV='env -i HOME=/root TERM=dumb LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive PA
 B="$BENV"' "$RUNL" --root "$R" /lib/ld-linux-aarch64.so.1 /usr/bin/bash -c'
 BF="$BENV"' "$RUNL" --root "$R" --fakeroot /lib/ld-linux-aarch64.so.1 /usr/bin/bash -c'
 BT="$BENV"' AYANA_TRACE=1 "$RUNL" --root "$R" /lib/ld-linux-aarch64.so.1 /usr/bin/bash -c'
+
+sec "0. foundation (engine design checks)"
+mkdir -p "$TMPDIR/found"
+run '"$FOUND" "$TMPDIR/found"' 60
 
 sec "1. app sandbox"
 run 'id; cat /proc/self/attr/current; echo'
