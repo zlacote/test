@@ -504,10 +504,14 @@ update and its state layout may differ.
 **G13. Snapshot pause, size and space [9].** Hashing measured at ~6 ms per
 100 MB on the device, so the stop is short. Zero pages skipped, pages
 compressed, free space checked first: the reference device had ~1.2 GB
-free. Writing happens during the stop because memory pressure, the main
-trigger, leaves no memory to copy into. *Rejected:* copying changed pages
-to memory and writing after resuming - needs memory exactly when there is
-none.
+free. Changed pages are copied to a buffer during the stop and written
+after resuming, so the stop lasts only milliseconds; under memory pressure
+there is no memory for the buffer, so only then is writing done during the
+stop. A stop of milliseconds does not reduce exactness: Linux never
+promises a program when it runs, and the scheduler takes the CPU away for
+such times constantly; deadlines are kept because the engine performs the
+waits (E4). *Rejected:* always writing during the stop (first version) -
+longer pauses for no reason when memory is available.
 
 **G14. Foreground service type `specialUse`; notification permission asked
 at onboarding [7].** A terminal running user programs fits no specific
@@ -556,8 +560,25 @@ seam. Open points:
 - the original bytes are what debuggers and `/proc/<pid>/mem` readers are
   shown; a program reading its own code with ordinary loads would see the
   patch (a remaining seam, rare: self-checking code);
+- only sites whose syscall the engine needs are patched; a site with a
+  fixed syscall number that the engine never needs (most `read`/`write`
+  wrappers) stays untouched and costs nothing; sites with a number known
+  only at run time (the generic `syscall()` function) get a stub;
 - consequence: the libc's own mutex code is no longer changed, so D2 (PI
-  futexes for robust mutexes) no longer holds; see P2.
+  futexes for robust mutexes) no longer holds; P2 covers that case for all
+  programs.
+- *Considered and rejected:* combining P1 with a rebuilt glibc to keep D2.
+  Speed comes from avoiding the 0.7 us trap, which both achieve; a rebuilt
+  glibc calling the engine directly saves at most a few nanoseconds over a
+  stub. glibc otherwise talks to the kernel only through syscalls (and the
+  vDSO, handled separately), so a rebuilt glibc removes no other class of
+  errors. Which libc an image has does not change the speed. D2's benefit
+  is covered more widely by P2 (every program, every libc, static binaries
+  too). The rebuild would bring back everything P1 removes: a build per
+  distribution and version, the window after each libc update, a libc on
+  disk that differs from the package (`dpkg --verify` reports it, against
+  A1), no help for static binaries, LGPL obligations. Nothing about it would
+  be per phone: phone differences are handled by the engine's tables.
 The author raised the inconsistency of the rebuilt-libc approach ("why can
 one part update while the other does not, if they must go together"); P1
 removes it.

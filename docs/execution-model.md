@@ -729,10 +729,15 @@ last save.
   at quiet moments find most files closed, so most processes resume
   instead of restarting. The bridge shows the cost (size, pause, data
   written per hour, which matters for flash wear).
-- **Pause**: the container stays stopped while pages are hashed (~6 ms per
-  100 MB on the device) and changed pages are written. Under memory
-  pressure there is no spare memory to copy into, so writing happens during
-  the stop; the pause is shown to the user.
+- **Pause**: the container stays stopped only while pages are hashed (~5-6
+  ms per 100 MB on the device) and the changed ones are copied to a buffer;
+  they are written to disk after the container runs again. Only under
+  memory pressure, when there is no memory for a buffer, is writing done
+  during the stop. To the programs a pause of a few milliseconds is
+  indistinguishable from the scheduler giving the CPU to another process,
+  which happens all the time on any Linux: waits keep their deadlines (the
+  engine performs them) and at most wake a few milliseconds late. The
+  pause is shown to the user.
 - **Storage**: zero pages are not written; other pages are compressed with
   a fast compressor. The last complete snapshot plus one in progress; the
   switch is atomic, so a kill during writing leaves the previous one
