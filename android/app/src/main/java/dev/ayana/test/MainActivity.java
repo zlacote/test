@@ -3,6 +3,7 @@ package dev.ayana.test;
 import android.app.Activity;
 import android.app.ActivityManager;
 import android.content.ContentValues;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.net.ConnectivityManager;
 import android.net.LinkProperties;
@@ -85,6 +86,37 @@ public class MainActivity extends Activity {
         });
     }
 
+    private String engineCost() throws InterruptedException {
+        File f = new File(getFilesDir(), "engine-mem.txt");
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+        startService(new Intent(this, EngineProbeService.class));
+        for (int i = 0; i < 50 && !f.exists(); i++) Thread.sleep(100);
+        Thread.sleep(200);
+        String ui = "";
+        try (BufferedReader r = new BufferedReader(new java.io.FileReader("/proc/self/smaps_rollup"))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.startsWith("Pss:") || line.startsWith("Private_Dirty:")) ui += line.replaceAll("\\s+", " ") + "; ";
+            }
+        } catch (IOException e) {
+            ui = e.toString();
+        }
+        String eng;
+        try {
+            eng = readText(f);
+        } catch (IOException e) {
+            eng = "engine process: no report (" + e.getMessage() + ")";
+        }
+        return eng + "\nui process (this test): " + ui;
+    }
+
+    private static String readText(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
     private void work() {
         try {
             File rootfs = new File(getFilesDir(), "rootfs");
@@ -111,6 +143,7 @@ public class MainActivity extends Activity {
             ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mi);
             append("memory: available " + (mi.availMem >> 20) + " MB, low-memory threshold "
                     + (mi.threshold >> 20) + " MB, low now " + mi.lowMemory + ", total " + (mi.totalMem >> 20) + " MB");
+            append(engineCost());
             File script = new File(getFilesDir(), "apptest.sh");
             try (InputStream in = getAssets().open("apptest.sh"); OutputStream out = new FileOutputStream(script)) {
                 copy(in, out, -1);

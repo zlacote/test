@@ -12,7 +12,8 @@
  *      oom_score_adj.
  *   H. survival and address space: dirty page tracking (soft-dirty,
  *      userfaultfd, mprotect), memory pressure source, parent-death signal,
- *      default-death re-raise, vDSO, address space top, GPU device nodes.
+ *      default-death re-raise, vDSO, address space top, GPU device nodes,
+ *      page hashing speed.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -732,6 +733,32 @@ static int h_space(void) {
   printf("    fixed map at %p: %s\n", hi, r == MAP_FAILED ? strerror(errno) : "ok");
   return 0;
 }
+/* Snapshot change detection without touching the program: hash every page
+ * and compare with the previous snapshot. Measures the pause per MB. */
+static int h_hash_speed(void) {
+  enum { MB = 64 };
+  size_t n = (size_t)MB << 20;
+  uint64_t *m = mmap(0, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m == MAP_FAILED) return errno;
+  for (size_t i = 0; i < n / 8; i++) m[i] = i * 0x9e3779b97f4a7c15ULL;
+  uint64_t acc = 0;
+  long t = now_ns();
+  for (size_t pg = 0; pg < n / 4096; pg++) {
+    const uint64_t *w = m + pg * 512;
+    uint64_t h0 = pg, h1 = ~pg, h2 = 0, h3 = 0;
+    for (int i = 0; i < 512; i += 4) {
+      h0 = (h0 ^ w[i]) * 0xff51afd7ed558ccdULL;
+      h1 = (h1 ^ w[i + 1]) * 0xc4ceb9fe1a85ec53ULL;
+      h2 = (h2 ^ w[i + 2]) * 0xff51afd7ed558ccdULL;
+      h3 = (h3 ^ w[i + 3]) * 0xc4ceb9fe1a85ec53ULL;
+    }
+    acc += h0 ^ h1 ^ h2 ^ h3;
+  }
+  long dt = now_ns() - t;
+  printf("    page hashing: %ld MB/s (%ld ms per 100 MB) [%llx]\n", (long)(MB * 1000000000.0 / dt),
+         (long)(dt / 1000000.0 * 100 / MB), (unsigned long long)(acc & 0xf));
+  return 0;
+}
 static int h_gpu(void) {
   const char *n[] = {"/dev/kgsl-3d0", "/dev/mali0", "/dev/dri/renderD128", "/dev/dri/card0"};
   for (int i = 0; i < 4; i++) {
@@ -803,5 +830,6 @@ int main(int argc, char **argv) {
   guarded("cleanup then default death", h_reraise);
   guarded("address space layout", h_space);
   guarded("GPU device nodes", h_gpu);
+  guarded("page hashing speed", h_hash_speed);
   return 0;
 }

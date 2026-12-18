@@ -8,4 +8,5 @@ public class Context {
   public static final String ACTIVITY_SERVICE = "activity";
   public <T> T getSystemService(Class<T> c) { return null; }
   public Object getSystemService(String name) { return null; }
+  public ComponentName startService(Intent i) { return null; }
 }

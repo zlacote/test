@@ -109,10 +109,17 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
 - **UI process**: the shell interface. Holds no container process; Android
   may kill it freely.
 - **Engine processes**: each runs a foreground service and is the parent and
-  child subreaper of the container processes it starts. The design allows
-  one engine per terminal session (or per group of sessions): a session
-  killed by Android does not take the others with it. Each engine costs
-  10-20 MB, so the grouping is a setting; the default is one engine.
+  child subreaper of the container processes it starts. Engine processes
+  are kept lean (no UI, no libraries beyond the service), so their real
+  cost is the private memory of an idle Android process (measured by the
+  test app). The grouping is a user setting:
+  - *shared*: one engine for all sessions; cheapest; the user is told that
+    Android killing it ends every session at once;
+  - *separate*: one engine per terminal session; a session killed by
+    Android does not take the others with it; the setting shows the measured
+    cost per session.
+  The default is *shared*: with snapshots (9) a kill loses only the time
+  since the last snapshot either way.
 - Container state is never owned by an engine process: it lives in a shared
   state file (4.5), so any engine can serve any container and a dead engine
   loses only its own processes.
@@ -399,9 +406,12 @@ token never appears in them (4.5).
   descriptors.
 - **Reserved address range**: the runtime image, gate, stacks and arenas
   occupy one range chosen at container start in a region the kernel's own
-  placement never uses (measured per device: top of the address space
-  layout). The kernel already avoids it for non-fixed mappings; fixed
-  mappings into it are refused (10).
+  placement never uses: between the top of the mmap area and the stack
+  (measured per device; on the reference device the address space is
+  39-bit, mappings grow down from ~0x7860000000, the stack is near
+  0x7ff0000000, and a fixed mapping at 0x7f00000000 succeeds). The kernel
+  already avoids it for non-fixed mappings; fixed mappings into it are
+  refused (10).
 - `vfork` children share the parent's memory: they must not modify the
   runtime's per-process records (credentials, virtual signal state); their
   changes are kept separate until exec.
@@ -505,9 +515,11 @@ What a distribution needs beyond the image, as data:
   installs an apt hook compares apt's own size estimate with the space
   Android can provide and stops with a notice in Ayana if it does not fit; a
   watcher warns when space runs low.
-- Memory pressure: the bridge watches available memory against Android's
-  low-memory threshold (and the kernel's pressure file where readable) and
-  triggers snapshots (9). It also shows the container's memory use.
+- Memory pressure: the bridge polls available memory against Android's
+  low-memory threshold (`ActivityManager.MemoryInfo`; `/proc/meminfo` is
+  readable, the kernel's pressure file is not) and triggers snapshots (9)
+  when it approaches the threshold. It also shows the container's memory
+  use.
 - Lifecycle: foreground service in each engine process; first-run guide to
   the battery optimization exemption and to the developer option "Disable
   child process restrictions".
@@ -518,7 +530,9 @@ What a distribution needs beyond the image, as data:
   GPU: Vulkan calls forwarded to Android's own Vulkan driver by a helper
   (works on every device; OpenGL on top through Zink); where the device's
   GPU kernel driver is reachable from the app and Mesa supports it, Mesa
-  drives it natively (a profile row per GPU family).
+  drives it natively (a profile row per GPU family). On the reference device
+  (Adreno) `/dev/kgsl-3d0` opens from the app, which is the device node
+  Mesa's Adreno Vulkan driver uses; DRI nodes are denied.
 - Audio: a PulseAudio/PipeWire-compatible server in a helper, output and
   input through AAudio.
 - Desktop integration: clipboard, opening URLs and files (`xdg-open` ->
@@ -591,14 +605,20 @@ last save.
   sockets), signal state, credentials, namespaces, cwd, root, timers,
   virtual numbers. The shared state file is already on disk.
 - **Incremental**: after the first full snapshot only pages changed since
-  the last one are written. The change-tracking mechanism is chosen per
-  device by measurement: userfaultfd write-protect, soft-dirty bits, or
-  mprotect tracking (probe H).
+  the last one are written. Changes are found by hashing every page while
+  the container is stopped and comparing with the hashes stored in the
+  previous snapshot. This touches nothing in the running program. Kernel
+  change tracking is not available to apps on the reference device
+  (soft-dirty bits absent, userfaultfd without write-protect), and tracking
+  by write-protecting pages was rejected: it is visible (page permissions in
+  `maps`), collides with programs that use SIGSEGV themselves (JVMs, JITs)
+  and costs ~8 us on the first write to each page.
 - **When**: on memory pressure from the bridge, before an app update, when
   the app goes to the background, and periodically. The period is a user
-  setting (off, or every few seconds up to every few hours); the bridge
-  shows the cost of the chosen period (snapshot size, pause per snapshot,
-  data written per hour, which matters for flash wear).
+  setting, anything from a few seconds to several hours, or off; the
+  default is every 5 minutes. The bridge shows the cost of the chosen
+  period (snapshot size, pause per snapshot, data written per hour, which
+  matters for flash wear).
 - **Storage**: the last complete snapshot plus one in progress; the switch
   is atomic, so a kill during writing leaves the previous one intact.
 - **Restore**: an engine recreates the process tree in order (parents before
@@ -691,20 +711,26 @@ the container's control or has no emulation that would be correct.
 | ptrace exit event after SIGKILL | stops, memory readable |
 | what a tracer sees of a trap | entry, fake exit, SIGSYS, `rt_sigreturn`, gate syscall |
 | raising own `oom_score_adj` | allowed |
+| catchable parent-death signal | delivered |
+| cleanup in a handler, then default death | parent sees "killed by signal" |
+| soft-dirty bits | absent |
+| userfaultfd | available, without write-protect |
+| first write to a write-protected page (SIGSEGV + mprotect) | ~7.9 us |
+| `/proc/pressure/memory` | denied |
+| address space | 39-bit; region between mmap area and stack free |
+| GPU nodes | `/dev/kgsl-3d0` opens; `/dev/dri/*` denied |
 | 32-bit ARM programs | run |
 | netlink: bind, RTM_GETLINK | denied; RTM_GETADDR allowed |
 | /proc/stat, /proc/uptime, /proc/net/* | denied; /proc/meminfo readable |
 | ICMP datagram socket | allowed; raw: denied |
 | Debian 13 with the prototype | bash, perl, python3 (threads), git over HTTPS, apt update, apt install of 52 packages, dpkg reinstall, ldconfig (static) |
 
-Pending verification (probe H in the test app): soft-dirty bits,
-userfaultfd write-protect, mprotect tracking cost, memory pressure sources,
-catchable parent-death signal, cleanup-then-default death, address space
-layout, GPU device nodes. The design picks among the alternatives above by
-these results; it does not depend on any single one.
+Pending verification in the test app: page hashing speed (the snapshot
+pause per 100 MB; ~9 ms on a desktop host) and the private memory of an
+idle engine process.
 
-Costs on device: plain syscall 0.21 us, trapped 0.96 us; getxattr 2.5 us;
-stat 2.0 us; process start through the runtime ~1.5 ms.
+Costs on device: plain syscall 0.21-0.27 us, trapped 0.92-0.96 us; getxattr
+2.5-3.7 us; stat 1.7-2.0 us; process start through the runtime ~1.5 ms.
 
 --------------------------------------------------------------------------
 ## 12a. Diagnostics and testing
