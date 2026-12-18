@@ -142,13 +142,17 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
   cleanup (3.6), snapshot freezes (9), debuggers (4.7). It is a separate
   failure domain on purpose: when Android kills an engine, the keeper still
   receives the exit stops of that engine's traced processes and cleans up
-  for the processes in other engines that shared state with them. If the
-  keeper itself is killed, its tracees simply lose their tracer; a new
-  keeper attaches to them again. Tracing processes that are not its
-  descendants needs the kernel to allow ptrace between processes of the
-  same app (no Yama restriction is present on the reference device; device
-  probe J). Where a device refuses it, each engine traces its own
-  processes and the cross-engine case is listed in 10.
+  for the processes in other engines that shared state with them. Tracing
+  is attached without `PTRACE_O_EXITKILL`, so if the keeper itself is
+  killed its tracees just lose their tracer and run on; the engines watch
+  the keeper through pidfd, one of them takes over the tracing at once,
+  and hands it back when a new keeper starts. A keeper of the keeper would
+  not help: a process can have only one tracer, so a standby cannot be
+  attached in advance (the remaining window is in 10). The keeper is the
+  least likely victim: tiny, with a foreground service. Tracing processes
+  that are not its descendants is allowed between processes of the same
+  app (verified on the device: a child of the engine process was seized,
+  stopped and detached by an unrelated process).
 - The UI process is frozen by Android when it is in the background (cached
   app freezer); engines and the keeper are not, because they run foreground
   services. All of Ayana's foreground services share one notification.
@@ -392,17 +396,14 @@ token never appears in them (4.5).
   need the engine. Traps carry a tag in `SECCOMP_RET_DATA`; the newest
   filter's data wins (verified), so the runtime's tags are reliable even for
   syscalls the platform also traps.
-- **64-bit processes**: the filter allows syscalls from the gate and traps
-  every other one. Each trap teaches the engine a syscall site, which is
-  then patched (4.8), so after the first runs almost nothing traps; the
-  engine sees every syscall and decides per syscall what it needs.
-- **32-bit processes** (no patching) use a selective filter that also
-  inspects arguments, so hot syscalls stay untrapped: `close`/`dup2`/
-  `dup3`/`fcntl(F_DUPFD)` are trapped only for the runtime's reserved
-  descriptor numbers; `mmap`/`munmap`/`mremap`/`mprotect`/`madvise` only
-  when they touch the runtime's address range or create shared writable
-  mappings (3.6); `futex` only for waits (9) and for PI operations in
-  translated processes.
+- **One rule for every process and architecture**: the filter allows
+  syscalls from the gate and traps every other one. The engine therefore
+  sees every syscall a program makes and decides per syscall what it
+  needs; there is no list of exceptions in the filter. Each trap also
+  teaches the engine a syscall site, which is then patched (4.8), so after
+  the first runs almost nothing traps. What cannot be patched (32-bit Thumb
+  code, JIT output, the vDSO's fallback syscalls) keeps trapping: slower,
+  never less exact.
 - The runtime's own syscalls go through one **gate** in the runtime's
   address range; the filter allows syscalls whose instruction pointer is
   the gate.
@@ -619,9 +620,14 @@ Rules:
 - Reads of code through ptrace or `/proc/<pid>/mem` show the original
   bytes. A program that reads its own code with ordinary loads sees the
   patch (10).
-- 32-bit ARM code is not patched: Thumb code mixes 2- and 4-byte
-  instructions and its 2-byte branch cannot reach a stub. 32-bit processes
-  use the translator with a selective filter (4.2).
+- 32-bit ARM code: the trap tells in which instruction set the `svc` ran.
+  Sites in ARM (A32) code are 4-byte instructions and are patched the same
+  way (a branch reaches 32 MB). Sites in Thumb code are not: a Thumb `svc`
+  is 2 bytes and a branch that reaches a stub is 4, and widening it would
+  overwrite the neighbouring instruction, which another branch may target.
+  Thumb sites trap every time; Debian's 32-bit libraries are mostly Thumb,
+  so 32-bit programs (rare, and absent on newer phones without 32-bit
+  support) pay ~1 us per syscall.
 - Code with no file behind it (JIT output) and the vDSO's rare fallback
   syscalls are not patched; they trap each time.
 Survey of the Debian 13 image: only 4 of 655 aarch64 ELF files contain
@@ -796,8 +802,9 @@ last save.
   original arguments and deadline; when its own stop interrupted one, it
   continues with the remaining time, invisibly; when a program signal did,
   the kernel's rules apply (4.4). The same knowledge makes a wait exact
-  after a restore. The cost is one trap per wait, which is a moment the
-  thread is about to sleep anyway.
+  after a restore. Waits reach the engine through patched sites (4.8)
+  without a trap; reads and writes on sockets with timeouts are made exact
+  by the pass-through stubs.
 - **What is saved**, per process: memory (private mappings by content,
   shared and file mappings by their backing objects, unlinked files by
   content), registers of every thread, descriptor table (files by virtual
@@ -900,14 +907,11 @@ the container's control or has no emulation that would be correct.
   restarted instead (9).
 - A fixed mapping requested inside the runtime's reserved range, or over a
   stub area (4.8), fails with ENOMEM.
-- Only on a device that refuses ptrace between processes of the same app
-  (2.2): if Android kills one engine, processes in other engines that
-  shared a robust mutex or semaphore with its processes are not told.
-- In code that is not patched (32-bit programs, code generated at run time,
-  files without section headers), socket calls with a timeout set through
-  `SO_RCVTIMEO`/`SO_SNDTIMEO` can return EINTR after a snapshot stop (Linux
-  shows the same after a stop signal); the filter cannot tell such sockets
-  apart without trapping every read and write.
+- If Android kills the keeper and, in the same moment, a process that
+  shares a robust mutex or semaphore with others dies from outside (or the
+  keeper dies together with an engine), that death is not cleaned up. A
+  process can have only one tracer, so no second keeper can stand by; the
+  window is the milliseconds until an engine takes over (2.2).
 - A program that reads its own machine code with ordinary memory loads sees
   the patched syscall sites (4.8); debuggers and `/proc/<pid>/mem` see the
   original.
@@ -994,6 +998,11 @@ caught signal costs ~49 us instead of ~9 us and fork+exit+wait ~1.67 ms
 instead of ~1.50 ms; `pidfd_getfd` works; an executable linked at
 0x7f00000000 ran 20 of 20 times; in a 32-bit process every candidate fixed
 address is free (stack near 0xffb0..., mappings below 0xf780...).
+
+Learned patching and the keeper, verified on the device: a page of
+file-backed code replaced at the same address by a patched anonymous copy
+runs the patched code; a process of another Android process of the app
+can be seized, stopped and detached.
 
 Measured for snapshots and engines: page hashing 15.6 GB/s (~6 ms per
 100 MB); an idle engine process ~3 MB private, ~4 MB proportional memory.

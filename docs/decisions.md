@@ -155,10 +155,24 @@ fail in testing.
 **B11. The native library path is never stored or passed through the
 environment [2.3].** It contains '=' and changes on every app update.
 
-**B12. The filter inspects arguments for hot syscalls [4.2].** `close`,
-`dup2`, `mmap`, `futex` are too frequent to trap always; only calls that
-touch the runtime's descriptors, address range or the futex operations the
-engine must see are trapped.
+**B12. One filter rule: allow the gate, trap everything else, in every
+process and architecture [4.2].** With learned patching (B3) a trap is
+paid once per site, so trapping everything costs nothing in the steady
+state, and the engine sees every syscall. History: the filter first
+listed which syscalls to trap and inspected arguments to keep `close`,
+`mmap` and `futex` untrapped; then 64-bit moved to "trap everything" and
+32-bit kept the list. The author saw the leftover list as a hole: two
+mechanisms, and syscalls the engine never sees in 32-bit programs (socket
+timeouts around snapshots stayed inexact there). *Rejected:* keeping the
+selective filter for 32-bit - a second mechanism and a seam, to save ~1 us
+per syscall in programs that are rare and absent on newer phones.
+
+**B17. 32-bit ARM sites are patched where the instruction set allows it
+[4.8].** The trap reports whether a `svc` ran in A32 or Thumb state. A32
+sites are 4 bytes and are patched like arm64. *Rejected:* patching Thumb
+sites by widening the 2-byte `svc` into a 4-byte branch - it overwrites the
+neighbouring instruction, and a branch elsewhere may target it, which a
+trap cannot rule out.
 
 **B13. Reserved descriptors and a reserved address range [4.5].** Daemons
 close every descriptor at start (`closefrom`), and programs can map at
@@ -327,9 +341,16 @@ exit stops and can clean up for processes in other engines that shared
 state with them (separate engines per session are the default, E3). The
 attach is eager, at the first shared writable mapping: a robust mutex in a
 file outlives its holder, and Linux marks it at the holder's death even if
-nobody else has the file open yet. *Rejected:* tracing by each engine -
-an engine's death would take the tracer with it; attaching only when a
-second process maps the same object - misses the file case above.
+nobody else has the file open yet. Non-descendant tracing between the
+app's processes was verified on the device. Tracing is attached without
+`PTRACE_O_EXITKILL`, so the keeper's own death kills nothing; engines watch
+it and one of them takes over at once. *Rejected:* tracing by each engine
+- an engine's death would take the tracer with it; attaching only when a
+second process maps the same object - misses the file case above; a keeper
+for the keeper (asked by the author) - a process can have only one tracer,
+so a standby cannot be attached in advance; the remaining window, the
+milliseconds of a takeover coinciding with an outside kill, is listed in
+execution-model 10.
 History: the first design ran cleanup in the process itself on every kind
 of death: default-action signals got a runtime handler that cleaned up and
 re-raised (verified), kills from inside became a reserved signal,
@@ -409,11 +430,11 @@ invisible either: measured on a host, `epoll_wait` returns EINTR and
 signals), while `nanosleep` and `poll` continue exactly. So blocking waits
 are performed by the engine, which knows their deadlines and continues
 them after its own stops, and after a restore. B1 does not apply: the
-tracer is attached only for the milliseconds of a snapshot. *Rejected:* a
-catchable signal; a ptrace stop alone, claimed to be invisible (the
-measurement shows otherwise); trapping every read and write to cover
-sockets with timeouts - the cost lands on the hottest calls (remaining
-seam listed instead).
+tracer is attached only for the milliseconds of a snapshot (or is the
+keeper already, D1). Sockets with timeouts are covered by pass-through
+stubs, which repeat a syscall interrupted by the freeze for a few
+nanoseconds (B3). *Rejected:* a catchable signal; a ptrace stop alone,
+claimed to be invisible (the measurement shows otherwise).
 
 **E5. Snapshots by activity: after a wave of activity settles, at once
 when the app goes to the background, on memory pressure, and by a safety
