@@ -362,6 +362,9 @@ killer), when no code of the victim runs.
   that typically qualify: databases, programs using shared memory with
   helpers (multiprocessing pools, graphical clients), JVMs (their
   performance-data file is a shared mapping).
+- **Tracing is invisible**: signals are passed on unchanged, and job
+  control stops (Ctrl-Z) are handled with `PTRACE_LISTEN`, so stopping and
+  continuing behave exactly as without a tracer; `TracerPid` reads 0 (8).
 - **One real tracer**: the keeper is the only real ptrace tracer.
   Debuggers (4.7) and snapshot freezes (9) go through it, so the roles
   never conflict, and a debugger can attach to any process of the container
@@ -573,8 +576,10 @@ six such words in executable segments, outside code sections). So sites
 are never guessed from the file. In a 64-bit process every syscall that
 does not come from the gate traps (4.2); the trap reports the exact address
 of an executed `svc`, which proves it is code. The engine then:
-- records the site for that library build (identified by content) in
-  Ayana's code cache;
+- records the site for that library build in Ayana's code cache (a build is
+  identified by a hash of its content, looked up by the file's device,
+  inode, ctime and size, so a library replaced by apt is never confused
+  with the old one);
 - patches it in the running process: the page is replaced, at the same
   address, by an anonymous copy carrying the patch, made executable after
   writing (a written file-backed page may not become executable, verified;
