@@ -1,6 +1,7 @@
 package dev.ayana.test;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.content.ContentValues;
 import android.graphics.Typeface;
 import android.net.ConnectivityManager;
@@ -106,6 +107,10 @@ public class MainActivity extends Activity {
             append(storageReport());
             append("phantom process monitor setting: "
                     + Settings.Global.getString(getContentResolver(), "settings_enable_monitor_phantom_procs"));
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getMemoryInfo(mi);
+            append("memory: available " + (mi.availMem >> 20) + " MB, low-memory threshold "
+                    + (mi.threshold >> 20) + " MB, low now " + mi.lowMemory + ", total " + (mi.totalMem >> 20) + " MB");
             File script = new File(getFilesDir(), "apptest.sh");
             try (InputStream in = getAssets().open("apptest.sh"); OutputStream out = new FileOutputStream(script)) {
                 copy(in, out, -1);

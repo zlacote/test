@@ -10,6 +10,9 @@
  *   G. death and observation: PI futex owner death, pidfd, ptrace exit
  *      event on SIGKILL, what a tracer sees of a trapped syscall,
  *      oom_score_adj.
+ *   H. survival and address space: dirty page tracking (soft-dirty,
+ *      userfaultfd, mprotect), memory pressure source, parent-death signal,
+ *      default-death re-raise, vDSO, address space top, GPU device nodes.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -44,6 +47,8 @@
 #include <sys/ioctl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <linux/userfaultfd.h>
+#include <sys/auxv.h>
 
 #define WRONG 250
 #define NR_OPENAT2 437
@@ -603,6 +608,140 @@ static int g_oom_adj(void) {
   return r;
 }
 
+/* ---------------- H. survival and address space ---------------- */
+static int h_softdirty(void) {
+  int c = open("/proc/self/clear_refs", O_WRONLY);
+  if (c < 0) return errno;
+  char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  m[0] = 1;
+  if (write(c, "4", 1) != 1) return errno;
+  int pm = open("/proc/self/pagemap", O_RDONLY);
+  if (pm < 0) return errno;
+  uint64_t e0 = 0, e1 = 0;
+  off_t off = (uintptr_t)m / 4096 * 8;
+  if (pread(pm, &e0, 8, off) != 8) return errno;
+  m[0] = 2;
+  if (pread(pm, &e1, 8, off) != 8) return errno;
+  int b0 = (int)(e0 >> 55 & 1), b1 = (int)(e1 >> 55 & 1);
+  printf("    soft-dirty bit after clear: %d, after write: %d\n", b0, b1);
+  return (b0 == 0 && b1 == 1) ? 0 : WRONG;
+}
+static int h_uffd(void) {
+  int fd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | 1 /* UFFD_USER_MODE_ONLY */);
+  if (fd < 0) {
+    int e = errno;
+    fd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return e;
+    printf("    user-mode-only flag refused (errno %d), plain works\n", e);
+  }
+  struct uffdio_api api = {.api = UFFD_API, .features = 0};
+  if (ioctl(fd, UFFDIO_API, &api)) return errno;
+  printf("    features 0x%llx, write-protect %s\n", (unsigned long long)api.features,
+         (api.features & (1ULL << 0) /* PAGEFAULT_FLAG_WP */) ? "yes" : "no");
+  char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  m[0] = 1;
+  struct uffdio_register rg = {.range = {(uintptr_t)m, 4096}, .mode = UFFDIO_REGISTER_MODE_WP};
+  if (ioctl(fd, UFFDIO_REGISTER, &rg)) { printf("    register write-protect: errno %d\n", errno); return 0; }
+  struct uffdio_writeprotect wp = {.range = {(uintptr_t)m, 4096}, .mode = UFFDIO_WRITEPROTECT_MODE_WP};
+  printf("    write-protect a page: %s\n", ioctl(fd, UFFDIO_WRITEPROTECT, &wp) ? strerror(errno) : "ok");
+  return 0;
+}
+static char *g_mp;
+static void on_segv(int s, siginfo_t *si, void *c) {
+  (void)s; (void)c;
+  mprotect((void *)((uintptr_t)si->si_addr & ~4095UL), 4096, PROT_READ | PROT_WRITE);
+}
+static int h_mprotect_cost(void) {
+  enum { N = 2000 };
+  struct sigaction sa = {0};
+  sa.sa_sigaction = on_segv;
+  sa.sa_flags = SA_SIGINFO;
+  sigaction(SIGSEGV, &sa, 0);
+  g_mp = mmap(0, N * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  for (int i = 0; i < N; i++) g_mp[i * 4096] = 1;
+  mprotect(g_mp, N * 4096, PROT_READ);
+  long t = now_ns();
+  for (int i = 0; i < N; i++) g_mp[i * 4096] = 2;
+  printf("    first write to a protected page: %ld ns\n", (now_ns() - t) / N);
+  return 0;
+}
+static int h_pressure(void) {
+  char b[256] = {0};
+  int f = open("/proc/pressure/memory", O_RDONLY);
+  if (f < 0) { printf("    /proc/pressure/memory: %s\n", strerror(errno)); }
+  else { if (read(f, b, sizeof b - 1) > 0) printf("    %s", b); close(f); }
+  f = open("/proc/meminfo", O_RDONLY);
+  printf("    /proc/meminfo: %s\n", f < 0 ? strerror(errno) : "readable");
+  return 0;
+}
+static int h_pdeathsig(void) {
+  int pfd[2];
+  if (pipe(pfd)) return errno;
+  pid_t mid = fork();
+  if (mid == 0) {
+    pid_t c = fork();
+    if (c == 0) {
+      sigset_t ss;
+      sigemptyset(&ss);
+      sigaddset(&ss, SIGRTMIN + 3);
+      sigprocmask(SIG_BLOCK, &ss, 0);
+      prctl(PR_SET_PDEATHSIG, SIGRTMIN + 3);
+      if (write(pfd[1], "r", 1) != 1) _exit(1);
+      struct timespec to = {5, 0};
+      int got = sigtimedwait(&ss, 0, &to);
+      char r = got == SIGRTMIN + 3 ? 'y' : 'n';
+      if (write(pfd[1], &r, 1) != 1) _exit(1);
+      _exit(0);
+    }
+    char x;
+    if (read(pfd[0], &x, 1) != 1) _exit(1);
+    _exit(0); /* parent dies */
+  }
+  waitpid(mid, 0, 0);
+  char r = 0;
+  struct pollfd pf = {pfd[0], POLLIN, 0};
+  if (poll(&pf, 1, 6000) <= 0 || read(pfd[0], &r, 1) != 1) return WRONG;
+  printf("    catchable signal on parent death delivered: %c\n", r);
+  return r == 'y' ? 0 : WRONG;
+}
+static void on_term(int s) {
+  /* the runtime's cleanup would run here, then the default action */
+  signal(s, SIG_DFL);
+  sigset_t ss;
+  sigemptyset(&ss);
+  sigaddset(&ss, s);
+  sigprocmask(SIG_UNBLOCK, &ss, 0);
+  raise(s);
+}
+static int h_reraise(void) {
+  pid_t c = fork();
+  if (c == 0) { signal(SIGTERM, on_term); pause(); _exit(0); }
+  usleep(50000);
+  kill(c, SIGTERM);
+  int st;
+  waitpid(c, &st, 0);
+  printf("    child status: %s %d\n", WIFSIGNALED(st) ? "killed by signal" : "exited", WIFSIGNALED(st) ? WTERMSIG(st) : WEXITSTATUS(st));
+  return (WIFSIGNALED(st) && WTERMSIG(st) == SIGTERM) ? 0 : WRONG;
+}
+static int h_space(void) {
+  int sp;
+  printf("    vDSO at %p; stack near %p; mmap near %p\n", (void *)getauxval(AT_SYSINFO_EHDR), (void *)&sp,
+         mmap(0, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  void *hi = (void *)0x7f00000000UL;
+  void *r = mmap(hi, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  printf("    fixed map at %p: %s\n", hi, r == MAP_FAILED ? strerror(errno) : "ok");
+  return 0;
+}
+static int h_gpu(void) {
+  const char *n[] = {"/dev/kgsl-3d0", "/dev/mali0", "/dev/dri/renderD128", "/dev/dri/card0"};
+  for (int i = 0; i < 4; i++) {
+    int f = open(n[i], O_RDWR | O_CLOEXEC);
+    printf("    %-20s %s\n", n[i], f < 0 ? strerror(errno) : "opened");
+    if (f >= 0) close(f);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -654,5 +793,15 @@ int main(int argc, char **argv) {
   guarded("ptrace exit event on SIGKILL", g_ptrace_exit);
   guarded("what a tracer sees of a trap", g_tracer_view);
   guarded("raise own oom_score_adj", g_oom_adj);
+
+  printf("\n-- H. survival and address space --\n");
+  guarded("soft-dirty page tracking", h_softdirty);
+  guarded("userfaultfd", h_uffd);
+  guarded("mprotect write tracking cost", h_mprotect_cost);
+  guarded("memory pressure sources", h_pressure);
+  guarded("catchable parent-death signal", h_pdeathsig);
+  guarded("cleanup then default death", h_reraise);
+  guarded("address space layout", h_space);
+  guarded("GPU device nodes", h_gpu);
   return 0;
 }
