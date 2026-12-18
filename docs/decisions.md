@@ -346,7 +346,13 @@ Why a separate process: a filesystem whose structures many processes
 change (an image's block maps and journal, an overlay's copy-up of a file
 that two processes open for writing at once) needs one owner, which on
 Linux is the kernel; a driver inside every program's process would give
-each its own view, and two would corrupt the image or lose a write. The
+each its own view, and two would corrupt the image or lose a write. This is
+the Linux model, not a different one: on Linux, programs also do not write
+to a filesystem themselves; each write is a syscall, a request carried
+into the single kernel, which owns the filesystem. Ayana cannot add code
+to the phone's kernel, so the owner is an ordinary process and a request
+travels between processes (tens of microseconds instead of a fraction of
+one); only the transport differs. The
 first version of this entry gave "the engine has no heap" as the reason;
 the author questioned that constraint, rightly (G15). Proposed in an
 outside review; moving overlay too is an addition here. *Rejected:*
