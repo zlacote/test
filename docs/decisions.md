@@ -975,22 +975,39 @@ use when memory is short. The keeper prefetches with `process_madvise`
 pages back out afterwards. *Rejected:* skipping swapped pages as unchanged
 - a page can be swapped in, written and swapped out between two
 snapshots; counting major faults per process - a swap-in found in the
-swap cache is a minor fault, so the count misses some.
+swap cache is a minor fault, so the count misses some;
+`process_madvise` from the keeper - refused to apps.
 
-**E14. Restore gives back the pointer-authentication keys and the vDSO
-address; it runs from the runtime's window [9].** Found here. Debian
-signs return addresses (arm64 branch protection) and the reference CPU
-authenticates them; a restored process with new random keys would crash
-on its first return through a saved frame, so restore always failing on
-such devices. The keys are read and set with ptrace (the kernel's
-checkpoint-restore interface, also used by CRIU; device probe P). glibc
-stores vDSO function addresses, so the vDSO is moved back to its old
-address, or, after a kernel update, replaced there by the runtime's
-forwarding image. The window is at the same address in every process,
-so restore code there can clear the new exec's own stack and mappings.
-*Rejected:* disabling pointer authentication for restored processes -
-already signed addresses would still carry their signature bits and
-fault.
+**E14. Pointer authentication is switched off in container processes;
+restore moves the vDSO back; restore runs from the runtime's window [9].**
+Found here. Debian signs return addresses (arm64 branch protection) and
+the reference CPU checks them; a value signed in one exec kills the
+process that checks it in another (device probe P). A restored process is
+a new exec, so every resumed process would crash on its first return
+through a saved frame: snapshots would never resume anything on such
+phones. The keys cannot be carried over: the ptrace interface for them
+exists only in kernels built for checkpointing (EINVAL on the device).
+So the runtime switches the keys off at every exec, before the program
+runs, and the container is presented as an arm64 CPU without pointer
+authentication (capability bits, `/proc/cpuinfo`, `PR_PAC_*`), which
+Debian's code supports anyway; the only trace of the real CPU is a direct
+read of its identification registers (execution-model 10). What is lost
+is a hardening against memory-corruption attacks, not a function (A3).
+glibc stores vDSO function addresses, so the vDSO is moved back to its
+old address (verified), or after a kernel update replaced there by the
+runtime's forwarding image. The window is at the same address in every
+process, so restore code there can clear the new exec's own stack and
+mappings. *Rejected:* reading and setting keys with ptrace - not
+available; keeping the keys and restarting every process at restore -
+snapshots would be useless on current phones; switching keys off only
+at restore - addresses already signed would still carry their
+signatures and fault.
+
+**E13 addition.** The keeper cannot page another process's memory in or
+out with `process_madvise` (EPERM on the device). It brings swapped
+memory back by reading it from outside (`process_vm_readv`) and has each
+process page it out again by running `madvise` in a stopped thread
+through ptrace (device probe Q).
 
 **E10. Automatic wake lock while the container works [9].** Android lets
 the CPU sleep with the screen off even with a foreground service, which

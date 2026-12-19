@@ -1533,15 +1533,17 @@ last save.
   runs short. The page map only says that a page is swapped, not which
   slot holds it (device: the location is hidden from apps), so an
   unchanged swapped page cannot be recognised without reading it. Hence:
-  before freezing, the keeper asks the kernel to bring the swapped pages
-  of the container's processes back (`process_madvise` with
-  `MADV_WILLNEED`) while they still run; during the freeze it hashes
-  them at memory speed (pages swapped out again in between are still
-  read, only slower, so nothing is ever skipped); after the snapshot it
-  hands back what it brought in (`MADV_PAGEOUT`), so memory use returns to
-  where Android had put it. Device probe P checks that one process may do
-  this to another; where it cannot, those pages are read during the
-  freeze, which is exact and only slower.
+  before freezing, the keeper brings the swapped pages of the container's
+  processes back by reading them from outside (`process_vm_readv`) while
+  the processes still run; during the freeze it hashes them at memory
+  speed (pages swapped out again in between are still read, only slower,
+  so nothing is ever skipped); at the end of the freeze it has each
+  process give back what was brought in, by running one `madvise`
+  (`MADV_PAGEOUT`) inside a stopped thread of it through ptrace and the
+  runtime's gate, so memory use returns to where Android had put it.
+  Asking the kernel directly (`process_madvise` from the keeper) is
+  refused to apps (device probe P: EPERM); device probe Q checks the two
+  ways used instead.
 - **Storage**: zero pages are not written; other pages are compressed with
   a fast compressor. The last complete snapshot plus one in progress; the
   switch is atomic, so a kill during writing leaves the previous one
@@ -1581,17 +1583,26 @@ last save.
   so it can clear the new process's own stack and mappings away before
   laying the saved memory out at its old addresses.
   - **Pointer-authentication keys.** Debian builds arm64 code with return
-    address signing (and the reference CPU has it), so every saved stack
-    holds return addresses signed with the old process's secret keys; a
-    new exec gets new random keys, and the first return through a saved
-    frame would fail. The keeper reads a process's keys with ptrace at
-    the snapshot (they are saved with its registers) and sets them in the
-    restored process before it runs (device probe P).
+    address signing, and the reference CPU checks it: every saved stack
+    holds return addresses signed with the old process's secret keys, a
+    new exec gets new random keys, and a value signed in one exec kills
+    the process that checks it in another (device probe P). The kernel
+    lets no app read or set another process's keys (the ptrace interface
+    for that exists only in kernels built for checkpointing: EINVAL on
+    the device). So the keys are never used in the container: the
+    runtime switches them off at every exec before the program starts
+    (`PR_PAC_SET_ENABLED_KEYS`; the kernel switches them on again at each
+    exec), and the signing instructions then leave addresses unchanged
+    (device probe Q checks it). The container's CPU accordingly has no
+    pointer authentication: the capability bits in the auxiliary vector,
+    `/proc/cpuinfo` and the `PR_PAC_*` requests say so, as on any arm64 CPU
+    without it, where Debian's code runs the same way. The one place the
+    real CPU shows through is listed in 10.
   - **The vDSO's address.** glibc keeps the addresses of the vDSO's
     functions, and a thread may be frozen inside the vDSO, so the
     restored process needs the vDSO where the old one had it. The new
-    process's vDSO and its data page are moved there (`mremap`; device
-    probe P). If the kernel changed since the snapshot (a system update),
+    process's vDSO and its data page are moved there (`mremap`; verified
+    on the device: the moved vDSO answers `clock_gettime`). If the kernel changed since the snapshot (a system update),
     the functions may sit at other offsets, so the runtime's own vDSO
     image (3.4) is placed there instead, with the old entry points calling
     the new vDSO.
@@ -1686,6 +1697,9 @@ the container's control or has no emulation that would be correct.
   milliseconds until an engine takes over (2.2). Semaphore undo values,
   attachments and queue registrations are not affected: they live in the
   objects, and the next keeper finds every death (3.6).
+- A program that reads the CPU's identification registers itself (the
+  kernel answers those instructions directly) sees pointer authentication,
+  which the container's CPU otherwise does not offer (9).
 - A program that reads its own machine code with ordinary memory loads sees
   the patched syscall sites (4.8); debuggers and `/proc/<pid>/mem` see the
   original.
