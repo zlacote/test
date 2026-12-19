@@ -65,8 +65,9 @@ jobs:
           echo "=== how libc reaches the kernel for read, openat, close, ppoll ===" | tee -a build_out/build.log
           libc=/tmp/rootfs/usr/lib/aarch64-linux-gnu/libc.so.6
           for f in read openat close ppoll; do
-            aarch64-linux-gnu-objdump -d --no-show-raw-insn --disassemble="$f@@GLIBC_2.17" "$libc" 2>/dev/null \
-              | grep -E "^\s+[0-9a-f]+:" | head -n 40 | grep -E "svc|bl\s|\bb\s|x8|w8" | sed "s/^/$f: /" | tee -a build_out/build.log
+            a=$(aarch64-linux-gnu-nm -D "$libc" | awk -v f=$f '$3==f||$3==f"@@GLIBC_2.17"{print $1; exit}')
+            aarch64-linux-gnu-objdump -d --no-show-raw-insn --start-address=0x$a --stop-address=$(printf '0x%x' $((0x$a+240))) "$libc" \
+              | grep -E "svc|\sbl?\s|w8|x8" | head -n 12 | sed "s/^/$f: /" | tee -a build_out/build.log
           done
 
       - name: Native executables
