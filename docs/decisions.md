@@ -334,7 +334,11 @@ before it, because its heap grows after it. A program cannot see the
 blocks, so to it their ranges are free: the engine answers `munmap`,
 `mprotect` and `madvise` there as for unmapped memory, and a fixed
 mapping over a block returns its sites to their original code and takes
-the range. *Rejected:* a window mapped at run time - the vDSO race;
+the range. Found here too: a patched copy of a page must keep `PROT_BTI` (Debian
+code is built with branch protection and the reference CPU enforces it),
+and addresses are compared after stripping a top-byte tag, as the kernel
+does for programs that enabled the tagged address ABI.
+*Rejected:* a window mapped at run time - the vDSO race;
 refusing fixed mappings over stub blocks (the previous text) - a refusal
 where Linux succeeds; trapping only the fixed window by filter arguments
 - stub blocks are at dynamic addresses.
@@ -634,10 +638,15 @@ inside each process - no single owner.
 shows them [3.5].** Same as any Android app. *Rejected:* hiding them -
 would require emulating the default namespace's sockets, slowing everything.
 Ports below 1024: an outside review stated that Android refuses them to
-apps; on the reference device `bind` to port 80 succeeds (device probe),
-so they work natively there, and device probe M reads the kernel's
-threshold. For a device that refuses them the engine binds a high port and
-keeps a virtual-to-real table, so the container still sees its own port.
+apps. The device showed a narrower truth: TCP 22 and 80 bind, UDP 53 on
+127.0.0.53 is refused (EACCES). So every refused bind is remapped: the
+engine binds a high port and keeps a container-wide virtual-to-real
+table, applied to both ends of local connections (bind, connect, sendto
+inward; getsockname, getpeername, accept, recvfrom outward). The DNS
+proxy (C28) sits behind the same table, so it never depends on port 53.
+*Rejected:* remapping only by a fixed list of low ports - the refusal is
+by protocol and address too, and the kernel's EACCES is the exact
+signal.
 
 **C28. DNS through a proxy that passes queries to Android's resolver
 [3.5].** `resolv.conf` names a loopback address the keeper answers; each
@@ -1081,8 +1090,10 @@ distribution's Mesa stays untouched, so A1 holds; per-device paths are
 what profile rows are for (principle 7); on Adreno, the most common phone
 GPU, Mesa's own driver offers Vulkan features that emulation layers such
 as DXVK need and Android's driver often lacks. Whether its frames can
-reach the screen without a copy is not known yet and is measured first
-(H). The drivers are found through `/etc/vulkan/icd.d`, not
+reach the screen without a copy was measured (device probe N): an Android
+display buffer's memory is accepted by the Adreno driver, so Mesa
+renders into what the screen shows, with no copy. The drivers are found
+through `/etc/vulkan/icd.d`, not
 `VK_DRIVER_FILES` (the review's suggestion), which would hide drivers the
 user installs.
 
@@ -1155,11 +1166,6 @@ for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
 
 - Store-policy acceptance of `specialUse` for distribution through Google
   Play is unknown until submission; other stores have no such review.
-- How frames of the native Mesa driver on Adreno reach the screen:
-  imported into an Android buffer without a copy (an `AHardwareBuffer`'s
-  memory given to the GPU driver), or copied once per frame. Device
-  probe N (a display buffer imported into `/dev/kgsl-3d0` the way Mesa
-  imports memory) decides before the native GPU row is built (G9).
 - Whether snapshots (9) ship in the first release. The author is unsure:
   the feature is unique and very useful, and it is the most complex part.
   The design keeps it (its foundation costs on steps 1-9 are only engine-

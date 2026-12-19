@@ -430,16 +430,27 @@ time and are shared through the shared state file.
   which is what ping needs.
 - Ports opened in the first namespace are reachable from other apps on the
   phone through localhost, as for any Android app; Ayana shows which ports
-  are open. Ports below 1024 bind natively where the kernel allows it (on
-  the reference device `bind` to port 80 succeeds; device probe M also
-  checks 22 and 53 and reads `ip_unprivileged_port_start`). On a device
-  that refuses them, the engine binds a free high port and keeps a
-  virtual-to-real port table, so the container sees its port 80; only
-  other apps and other devices see the real port.
+  are open.
+- **Ports the platform refuses are remapped.** On the reference device
+  TCP ports 22 and 80 bind, but binding UDP port 53 on 127.0.0.53 fails
+  with EACCES (device probe M; probe O narrows down whether the protocol,
+  the address or the port decides). So a DNS server in the container
+  (dnsmasq, bind9, systemd-resolved's stub on 127.0.0.53:53) would fail
+  where Linux lets it run. When the kernel refuses a bind with EACCES,
+  the engine binds a free high port instead and records the pair in a
+  container-wide table (virtual address and port to real port). The
+  table works in both directions, because both ends of a local
+  connection are inside the container: `bind`, `connect`, `sendto` and
+  `sendmsg` to a remapped local address go to the real port, and
+  `getsockname`, `getpeername`, `accept` and `recvfrom` report the
+  virtual one (all of these are engine syscalls, 4.9). Only other apps
+  and other devices see the real port.
 - **DNS goes through Android's own resolver.** `/etc/resolv.conf` names a
   DNS proxy on a loopback address that no Linux software claims
   (127.0.0.35; not 127.0.0.53, which systemd-resolved takes if the user
-  installs it). The keeper answers it, over UDP and TCP, by passing each
+  installs it), port 53, which reaches the keeper's real port through the
+  port table above whether or not the platform allows port 53. The
+  keeper answers it, over UDP and TCP, by passing each
   query unchanged to `DnsResolver.rawQuery` of the active network. The
   container thereby follows everything the phone's DNS follows: Private
   DNS (encrypted DNS and the user's blocking provider), a VPN, a change of
@@ -447,9 +458,7 @@ time and are shared through the shared state file.
   network's server addresses into `resolv.conf` (the previous design)
   bypassed Private DNS and went stale between a network change and the
   rewrite. Verified on the device: `rawQuery` answers A, AAAA and TXT
-  queries for the active network (36-83 ms each). If the address
-  cannot be bound (another app holds it), the keeper falls back to writing
-  the network's servers.
+  queries for the active network (24-83 ms each).
 
 ### 3.6 Death: the kernel's cleanup for emulated objects
 When a process dies, Linux cleans up after it: robust mutexes are marked
@@ -1048,6 +1057,22 @@ Rules:
 - Reads of code through ptrace or `/proc/<pid>/mem` show the original
   bytes. A program that reads its own code with ordinary loads sees the
   patch (10).
+- **A patched page keeps every protection bit of the original.** Debian
+  builds arm64 code with branch protection, and ld.so marks such code
+  pages with `PROT_BTI` (the reference CPU supports it), under which an
+  indirect branch must land on a marked instruction. The anonymous copy
+  that replaces a page gets exactly the original's protection, `PROT_BTI`
+  included, so the program stays protected as on Linux; the patch adds
+  only direct branches, which BTI does not restrict, and the stub reaches
+  the runtime with an indirect call whose targets in the runtime start
+  with landing marks. `mprotect` is an engine syscall, so the engine
+  knows each page's current bits.
+- **Addresses in arguments are compared the way the kernel compares
+  them.** A program may carry a tag in the top byte of its pointers (arm64
+  top-byte-ignore; HWASan, Chrome) after enabling the tagged address ABI;
+  the kernel then strips the tag before using an address. The engine does
+  the same before testing an address against the runtime's window or a
+  stub block.
 - **Code that has been written is never executed from its file pages.**
   A library with text relocations (`DT_TEXTREL`, rare and mostly 32-bit)
   is written by ld.so and then made executable again; the kernel refuses
@@ -1361,8 +1386,10 @@ What a distribution needs beyond the image, as data:
   directory. No environment variable selects them (`VK_DRIVER_FILES` would
   hide drivers the user installs, such as lavapipe). How the native
   driver's frames reach the screen (imported into an Android buffer, or
-  copied once per frame) is measured by device probe N before that row
-  is built (decisions H).
+  copied once per frame) was measured by device probe N: a display
+  buffer's memory (two dma-buf descriptors) is accepted by the Adreno
+  driver the way Mesa imports memory, so Mesa renders straight into the
+  buffers the screen shows, without a copy.
 - Audio: a PulseAudio/PipeWire-compatible server in a helper, output and
   input through AAudio.
 - Desktop integration: clipboard, opening URLs and files (`xdg-open` ->
@@ -1723,14 +1750,16 @@ Fifth review, verified in CI on Debian 13's libc (glibc 2.41): `read`,
 `openat`, `close` and `ppoll` contain no syscall instruction of their own
 but branch to one shared cancellable-syscall function, whose `svc` takes
 its number from a register; libc has 411 sites (517 in glibc 2.39).
-Verified on a host: a second write through an already dirty shared page
-leaves the file's ctime unchanged, a write after `msync` changes it; a
-`flock` is released ~0.2 ms after its holder is SIGKILLed; a breakpoint
-written with `PTRACE_POKETEXT` into a child's file-backed code page runs
-(the kernel copies the page for that process). Device probe M repeats
-these on the phone and adds the round trip between processes, low ports
-and `DnsResolver.rawQuery`; the fixed-address probe now carries the 2 GB
-window.
+Verified on the device (probes M and N): a second write through an
+already dirty shared page leaves the file's ctime unchanged, a write after
+`msync` changes it; a `flock` is released ~1.3 ms after its holder is
+SIGKILLed; a breakpoint written with `PTRACE_POKETEXT` into a child's
+file-backed code page runs (the kernel copies the page for that
+process); a round trip between two processes costs ~18-21 us (socket or
+shared memory with futex alike); TCP ports 22 and 80 bind, UDP port 53 on
+127.0.0.53 is refused with EACCES; `DnsResolver.rawQuery` answers; an
+`AHardwareBuffer`'s dma-buf memory is imported by the Adreno driver; the
+2 GB window in the runtime's image held in 20 of 20 starts.
 
 Second review, verified on the device: user xattrs refused on FIFOs and
 socket files; atomic name exchange into a link works; all threads of a
