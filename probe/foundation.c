@@ -43,6 +43,10 @@
  *      port), reading memory that Android has swapped out (snapshot cost),
  *      what the page map tells about swapped pages, branch protection
  *      (BTI) on executable mappings.
+ *   P. restore of a process on a new exec: its pointer-authentication
+ *      keys (return addresses on a saved stack are signed with them), its
+ *      vDSO at the old address, and paging another process's memory in
+ *      and out (process_madvise) around a snapshot.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -1780,8 +1784,212 @@ static int o_bti(void) {
   return 0;
 }
 
+/* ---------------- P. restore on a new exec ---------------- */
+#if defined(__aarch64__)
+#ifndef NT_ARM_PACA_KEYS
+#define NT_ARM_PACA_KEYS 0x407
+#endif
+struct pac_keys { uint64_t k[8]; }; /* apia, apib, apda, apdb: 128 bits each */
+static uint64_t pac_sign(uint64_t ptr, uint64_t mod) {
+  register uint64_t x17 __asm__("x17") = ptr;
+  register uint64_t x16 __asm__("x16") = mod;
+  __asm__ volatile("hint #8" : "+r"(x17) : "r"(x16)); /* PACIA1716 */
+  return x17;
+}
+static uint64_t pac_auth(uint64_t ptr, uint64_t mod) {
+  register uint64_t x17 __asm__("x17") = ptr;
+  register uint64_t x16 __asm__("x16") = mod;
+  __asm__ volatile("hint #12" : "+r"(x17) : "r"(x16)); /* AUTIA1716 */
+  return x17;
+}
+#define PAC_PTR 0x0000007f12345678ULL
+#define PAC_MOD 42
+static int pac_mode(int argc, char **argv) {
+  if (!strcmp(argv[1], "--pac-sign")) {
+    uint64_t v = pac_sign(PAC_PTR, PAC_MOD);
+    FILE *f = fopen(argv[2], "w");
+    if (f) { fprintf(f, "%llx\n", (unsigned long long)v); fclose(f); }
+    raise(SIGSTOP);
+    return 0;
+  }
+  if (!strcmp(argv[1], "--pac-auth")) {
+    uint64_t v = strtoull(argv[2], 0, 16);
+    uint64_t r = pac_auth(v, PAC_MOD);
+    return r == PAC_PTR ? 0 : 1;
+  }
+  return -1;
+}
+static int pac_child(const char *self, const char *mode, const char *arg) {
+  pid_t c = fork();
+  if (c == 0) {
+    ptrace(PTRACE_TRACEME, 0, 0, 0);
+    execl(self, self, mode, arg, (char *)0);
+    _exit(127);
+  }
+  int st;
+  waitpid(c, &st, 0); /* stopped at exec */
+  return c;
+}
+static int p_pac(void) {
+  if (!(getauxval(AT_HWCAP) & (1UL << 30))) { printf("    pointer authentication: not on this CPU\n"); return 0; }
+  char self[1024], file[1300];
+  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+  if (n <= 0) return errno;
+  self[n] = 0;
+  snprintf(file, sizeof file, "%s/p-signed", dir);
+  /* A: a fresh exec signs a pointer, then stops; read its keys. */
+  pid_t a = pac_child(self, "--pac-sign", file);
+  ptrace(PTRACE_CONT, a, 0, 0);
+  int st;
+  waitpid(a, &st, 0); /* its own SIGSTOP */
+  struct pac_keys ka;
+  struct iovec io = {&ka, sizeof ka};
+  int eg = ptrace(PTRACE_GETREGSET, a, NT_ARM_PACA_KEYS, &io) ? errno : 0;
+  kill(a, SIGKILL);
+  waitpid(a, &st, 0);
+  char signed_hex[64] = "";
+  FILE *f = fopen(file, "r");
+  if (f) { if (!fgets(signed_hex, sizeof signed_hex, f)) signed_hex[0] = 0; fclose(f); }
+  signed_hex[strcspn(signed_hex, "\n")] = 0;
+  /* B1: another fresh exec authenticates it with its own new keys. */
+  pid_t b1 = pac_child(self, "--pac-auth", signed_hex);
+  ptrace(PTRACE_CONT, b1, 0, 0);
+  waitpid(b1, &st, 0);
+  const char *own = WIFEXITED(st) ? (WEXITSTATUS(st) == 0 ? "valid" : "invalid pointer") : "killed by a signal";
+  /* B2: same, after its keys were set to A's. */
+  int es = -1;
+  const char *restored = "not tried";
+  if (!eg) {
+    pid_t b2 = pac_child(self, "--pac-auth", signed_hex);
+    struct iovec io2 = {&ka, sizeof ka};
+    es = ptrace(PTRACE_SETREGSET, b2, NT_ARM_PACA_KEYS, &io2) ? errno : 0;
+    ptrace(PTRACE_CONT, b2, 0, 0);
+    waitpid(b2, &st, 0);
+    restored = WIFEXITED(st) ? (WEXITSTATUS(st) == 0 ? "valid" : "invalid pointer") : "killed by a signal";
+  }
+  printf("    signed in one exec (%s), authenticated in a new exec: %s\n", signed_hex, own);
+  printf("    read keys with ptrace: %s; set them in the new exec: %s; then authenticated: %s\n",
+         eg ? strerror(eg) : "ok", es < 0 ? "-" : es ? strerror(es) : "ok", restored);
+  return 0;
+}
+static void *vdso_sym(char *base, const char *name) {
+  Elf64_Ehdr *eh = (Elf64_Ehdr *)base;
+  Elf64_Shdr *sh = (Elf64_Shdr *)(base + eh->e_shoff);
+  Elf64_Phdr *ph = (Elf64_Phdr *)(base + eh->e_phoff);
+  uint64_t load = 0;
+  for (int i = 0; i < eh->e_phnum; i++)
+    if (ph[i].p_type == PT_LOAD) { load = ph[i].p_vaddr; break; }
+  for (int i = 0; i < eh->e_shnum; i++) {
+    if (sh[i].sh_type != SHT_DYNSYM) continue;
+    Elf64_Sym *sym = (Elf64_Sym *)(base + sh[i].sh_offset);
+    char *str = base + sh[sh[i].sh_link].sh_offset;
+    for (size_t k = 0; k < sh[i].sh_size / sizeof *sym; k++)
+      if (sym[k].st_value && !strcmp(str + sym[k].st_name, name)) return base + (sym[k].st_value - load);
+  }
+  return 0;
+}
+static int p_vdso_move(void) {
+  int p[2];
+  if (pipe(p)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    char out[300];
+    unsigned long vlo = 0, vhi = 0, dlo = 0, dhi = 0;
+    FILE *f = fopen("/proc/self/maps", "r");
+    char line[512];
+    while (f && fgets(line, sizeof line, f)) {
+      unsigned long a, b;
+      if (sscanf(line, "%lx-%lx", &a, &b) != 2) continue;
+      if (strstr(line, "[vvar]")) { if (!vlo) vlo = a; vhi = b; }
+      if (strstr(line, "[vdso]")) { dlo = a; dhi = b; }
+    }
+    if (f) fclose(f);
+    unsigned long lo = vlo && vlo < dlo ? vlo : dlo, hi = vhi > dhi ? vhi : dhi;
+    char *res = mmap(0, hi - lo + (1UL << 20), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *dst = (char *)(((unsigned long)res + 0xfffff) & ~0xfffffUL);
+    int ok = 1;
+    if (vlo && mremap((void *)vlo, vhi - vlo, vhi - vlo, MREMAP_MAYMOVE | MREMAP_FIXED, dst + (vlo - lo)) == MAP_FAILED) ok = 0;
+    char *nd = mremap((void *)dlo, dhi - dlo, dhi - dlo, MREMAP_MAYMOVE | MREMAP_FIXED, dst + (dlo - lo));
+    if (nd == MAP_FAILED) ok = 0;
+    long t = -1;
+    if (ok) {
+      int (*cg)(int, struct timespec *) = (int (*)(int, struct timespec *))vdso_sym(nd, "__kernel_clock_gettime");
+      struct timespec ts = {0, 0};
+      if (cg && cg(CLOCK_MONOTONIC, &ts) == 0) t = ts.tv_sec;
+    }
+    int k = snprintf(out, sizeof out, "    vDSO with its data page moved by mremap: %s; clock_gettime through the moved vDSO: %s\n",
+                     ok ? "ok" : strerror(errno), t >= 0 ? "works" : "fails");
+    if (write(p[1], out, k) != k) _exit(1);
+    _exit(0);
+  }
+  close(p[1]);
+  char buf[400];
+  ssize_t n;
+  int st;
+  struct pollfd pf = {p[0], POLLIN, 0};
+  n = poll(&pf, 1, 3000) > 0 ? read(p[0], buf, sizeof buf - 1) : 0;
+  waitpid(c, &st, 0);
+  if (n > 0) { buf[n] = 0; printf("%s", buf); }
+  else printf("    vDSO move: the child %s\n", WIFSIGNALED(st) ? strsignal(WTERMSIG(st)) : "said nothing");
+  return 0;
+}
+#endif
+static int p_madvise_other(void) {
+  size_t len = 64UL << 20;
+  int p[2], q[2];
+  if (pipe(p) || pipe(q)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (size_t i = 0; i < len; i += 4096) m[i] = (char)(i >> 12) | 1;
+    if (write(p[1], &m, sizeof m) != sizeof m) _exit(1);
+    char x;
+    if (read(q[0], &x, 1) != 1) _exit(1);
+    _exit(0);
+  }
+  char *m;
+  if (read(p[0], &m, sizeof m) != sizeof m) return WRONG;
+  int pfd = (int)syscall(434, c, 0);
+  struct iovec io = {m, len};
+  char path[64];
+  snprintf(path, sizeof path, "/proc/%d/pagemap", c);
+  long r1 = syscall(440, pfd, &io, 1, 21 /* MADV_PAGEOUT */, 0);
+  int e1 = r1 < 0 ? errno : 0;
+  usleep(200000);
+  size_t sw = 0, pr = 0;
+  int pm = open(path, O_RDONLY);
+  for (size_t i = 0; pm >= 0 && i < len / 4096; i += 64) {
+    uint64_t ent;
+    if (pread(pm, &ent, 8, (off_t)(((uintptr_t)m / 4096 + i) * 8)) != 8) break;
+    sw += ent >> 62 & 1;
+    pr += ent >> 63 & 1;
+  }
+  long t = now_ns();
+  long r2 = syscall(440, pfd, &io, 1, 3 /* MADV_WILLNEED */, 0);
+  int e2 = r2 < 0 ? errno : 0;
+  long tw = (now_ns() - t) / 1000;
+  usleep(200000);
+  size_t pr2 = 0, sw2 = 0;
+  for (size_t i = 0; pm >= 0 && i < len / 4096; i += 64) {
+    uint64_t ent;
+    if (pread(pm, &ent, 8, (off_t)(((uintptr_t)m / 4096 + i) * 8)) != 8) break;
+    pr2 += ent >> 63 & 1;
+    sw2 += ent >> 62 & 1;
+  }
+  if (pm >= 0) close(pm);
+  if (write(q[1], "x", 1) != 1) return WRONG;
+  int st;
+  waitpid(c, &st, 0);
+  printf("    another process's memory, page out: %s (sampled: %zu swapped, %zu present); bring back in: %s in %ld us (sampled: %zu present, %zu still swapped)\n",
+         e1 ? strerror(e1) : "ok", sw, pr, e2 ? strerror(e2) : "ok", tw, pr2, sw2);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
+#if defined(__aarch64__)
+  if (argc >= 3 && !strncmp(argv[1], "--pac-", 6)) return pac_mode(argc, argv);
+#endif
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
   snprintf(dir, sizeof dir, "%s", argv[1]);
   snprintf(root, sizeof root, "%s/found-root", dir);
@@ -1888,5 +2096,12 @@ int main(int argc, char **argv) {
   guarded("binds the platform refuses", o_bind_matrix);
   guarded("reading swapped-out memory", o_swapped);
   guarded("branch protection on code pages", o_bti);
+
+  printf("\n-- P. restore on a new exec --\n");
+#if defined(__aarch64__)
+  guarded("pointer authentication keys", p_pac);
+  guarded("vDSO moved to an old address", p_vdso_move);
+#endif
+  guarded("page another process out and in", p_madvise_other);
   return 0;
 }
