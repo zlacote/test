@@ -25,6 +25,11 @@
  *      a filter added to all threads at once (TSYNC), sleeping reads under
  *      a ptrace freeze, mode-0000 directories as mount tripwires, a free
  *      pocket below a fixed-address executable.
+ *   L. fourth review: placeholder descriptors (O_PATH, socket whose peer
+ *      learns the last close), resolution without symlinks, a process that
+ *      declares itself non-dumpable, descriptor and credential passing,
+ *      signalfd, a real subreaper for a container's pid 1, syscall user
+ *      dispatch, the cost of an indirect call to a syscall gate.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -64,6 +69,7 @@
 #include <sys/epoll.h>
 #include <pthread.h>
 #include <dirent.h>
+#include <sys/signalfd.h>
 
 #define WRONG 250
 #define NR_OPENAT2 437
@@ -1222,6 +1228,226 @@ static int k_low_pocket(void) {
   return 0;
 }
 
+/* ---------------- L. fourth review ---------------- */
+static int l_opath(void) {
+  int fd = open(dir, O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return errno;
+  char b[4];
+  int r = read(fd, b, 1) < 0 ? errno : 0;
+  int w = write(fd, b, 1) < 0 ? errno : 0;
+  int ep = epoll_create1(0);
+  struct epoll_event ev = {.events = EPOLLIN};
+  int e = epoll_ctl(ep, EPOLL_CTL_ADD, fd, &ev) ? errno : 0;
+  struct pollfd pf = {fd, POLLIN, 0};
+  poll(&pf, 1, 0);
+  printf("    O_PATH placeholder: read %s, write %s, epoll_ctl %s, poll revents 0x%x\n", r ? strerror(r) : "ok",
+         w ? strerror(w) : "ok", e ? strerror(e) : "ok", pf.revents);
+  return r == EBADF && w == EBADF ? 0 : WRONG;
+}
+static int l_last_close(void) {
+  /* The owner keeps one end of a socket pair; the other end is the
+   * program's descriptor, copied by fork and dup. The owner must see EOF
+   * exactly when the last copy is gone, also when a holder is SIGKILLed. */
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    close(sp[0]);
+    int d = dup(sp[1]);
+    pid_t g = fork();
+    if (g == 0) { pause(); _exit(0); }
+    close(sp[1]);
+    close(d);
+    usleep(100000);
+    kill(g, SIGKILL);
+    waitpid(g, 0, 0);
+    _exit(0);
+  }
+  close(sp[1]);
+  char b;
+  struct pollfd pf = {sp[0], POLLIN, 0};
+  int before = 0;
+  long t0 = now_ns();
+  if (poll(&pf, 1, 50) == 0) before = 1; /* nothing yet: copies alive */
+  int r = poll(&pf, 1, 3000);
+  long n = r > 0 ? read(sp[0], &b, 1) : -1;
+  printf("    owner end: quiet while copies lived: %s; EOF after the last holder was killed: %s (%ld ms)\n",
+         before ? "yes" : "no", n == 0 ? "yes" : "no", (now_ns() - t0) / 1000000);
+  waitpid(c, 0, 0);
+  return before && n == 0 ? 0 : WRONG;
+}
+static int l_no_symlinks(void) {
+  char p[1300], l[1300];
+  snprintf(p, sizeof p, "%s/l-real", dir);
+  snprintf(l, sizeof l, "%s/l-link", dir);
+  mkdir(p, 0700);
+  unlink(l);
+  if (symlink("l-real", l)) return errno;
+  int dfd = open(dir, O_PATH | O_DIRECTORY);
+  struct how h = {O_PATH, 0, 0x04 /* RESOLVE_NO_SYMLINKS */};
+  int a = (int)syscall(437, dfd, "l-real", &h, sizeof h);
+  int ea = a < 0 ? errno : 0;
+  int b = (int)syscall(437, dfd, "l-link", &h, sizeof h);
+  int eb = b < 0 ? errno : 0;
+  printf("    no-symlink resolution: plain path %s, through a symlink %s\n", ea ? strerror(ea) : "opened",
+         eb ? strerror(eb) : "opened");
+  return ea == 0 && eb == ELOOP ? 0 : WRONG;
+}
+static int l_dumpable(void) {
+  int sp[2];
+  if (pipe(sp)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    if (write(sp[1], "r", 1) != 1) _exit(1);
+    pause();
+    _exit(0);
+  }
+  char x;
+  if (read(sp[0], &x, 1) != 1) return WRONG;
+  int s = ptrace(PTRACE_SEIZE, c, 0, 0) ? errno : 0;
+  if (!s) ptrace(PTRACE_DETACH, c, 0, 0);
+  long v = 0;
+  struct iovec lo = {&v, sizeof v}, re = {(void *)&g_kstop, sizeof v};
+  int m = process_vm_readv(c, &lo, 1, &re, 1, 0) < 0 ? errno : 0;
+  int pfd = (int)syscall(434, c, 0);
+  int g = pfd < 0 ? errno : ((int)syscall(438, pfd, 0, 0) < 0 ? errno : 0);
+  kill(c, SIGKILL);
+  waitpid(c, 0, 0);
+  printf("    child that set dumpable 0, seen by its parent: seize %s, read memory %s, take descriptor %s\n",
+         s ? strerror(s) : "ok", m ? strerror(m) : "ok", g ? strerror(g) : "ok");
+  return 0;
+}
+static int l_pass(void) {
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) return errno;
+  int on = 1;
+  setsockopt(sp[0], SOL_SOCKET, SO_PASSCRED, &on, sizeof on);
+  pid_t c = fork();
+  if (c == 0) {
+    int fd = open(dir, O_PATH | O_DIRECTORY);
+    char cbuf[CMSG_SPACE(sizeof(int))] = {0};
+    char d = 'x';
+    struct iovec io = {&d, 1};
+    struct msghdr mh = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf};
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &fd, sizeof fd);
+    _exit(sendmsg(sp[1], &mh, 0) == 1 ? 0 : 1);
+  }
+  char cbuf[256];
+  char d;
+  struct iovec io = {&d, 1};
+  struct msghdr mh = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = cbuf, .msg_controllen = sizeof cbuf};
+  long n = recvmsg(sp[0], &mh, 0);
+  int got = -1, cpid = -1, cuid = -1;
+  for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
+    if (cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
+    if (cm->cmsg_type == SCM_CREDENTIALS) {
+      struct ucred u;
+      memcpy(&u, CMSG_DATA(cm), sizeof u);
+      cpid = u.pid;
+      cuid = u.uid;
+    }
+  }
+  waitpid(c, 0, 0);
+  printf("    descriptor passed: %s; credentials attached: pid %d (sender %d), uid %d\n",
+         n == 1 && got >= 0 ? "yes" : "no", cpid, c, cuid);
+  return n == 1 && got >= 0 ? 0 : WRONG;
+}
+static int l_signalfd(void) {
+  sigset_t m;
+  sigemptyset(&m);
+  sigaddset(&m, SIGUSR2);
+  sigprocmask(SIG_BLOCK, &m, 0);
+  int fd = signalfd(-1, &m, SFD_CLOEXEC);
+  if (fd < 0) return errno;
+  pid_t c = fork();
+  if (c == 0) { kill(getppid(), SIGUSR2); _exit(0); }
+  struct signalfd_siginfo si;
+  struct pollfd pf = {fd, POLLIN, 0};
+  long n = poll(&pf, 1, 2000) > 0 ? read(fd, &si, sizeof si) : -1;
+  waitpid(c, 0, 0);
+  printf("    signalfd read: %s, sender pid %u (child %d)\n", n == sizeof si ? "ok" : "failed",
+         n == sizeof si ? si.ssi_pid : 0, c);
+  close(fd);
+  sigprocmask(SIG_UNBLOCK, &m, 0);
+  return n == sizeof si ? 0 : WRONG;
+}
+static int l_subreaper_pid1(void) {
+  int p[2];
+  if (pipe(p)) return errno;
+  pid_t s = fork();
+  if (s == 0) {
+    prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
+    pid_t c = fork();
+    if (c == 0) {
+      pid_t g = fork();
+      if (g == 0) { usleep(200000); pid_t pp = getppid(); if (write(p[1], &pp, sizeof pp) != sizeof pp) {} _exit(0); }
+      _exit(0); /* the middle process dies: g is orphaned */
+    }
+    waitpid(c, 0, 0);
+    pid_t me = getpid();
+    if (write(p[1], &me, sizeof me) != sizeof me) _exit(1);
+    while (wait(0) > 0) {}
+    _exit(0);
+  }
+  pid_t me = 0, pp = 0;
+  if (read(p[0], &me, sizeof me) != sizeof me || read(p[0], &pp, sizeof pp) != sizeof pp) return WRONG;
+  waitpid(s, 0, 0);
+  printf("    orphan's new parent %d, the process acting as pid 1 %d\n", pp, me);
+  return pp == me ? 0 : WRONG;
+}
+static int l_sud(void) {
+  char sel = 0;
+  long r = prctl(59 /* PR_SET_SYSCALL_USER_DISPATCH */, 1 /* ON */, 0, 0, &sel);
+  int e = r ? errno : 0;
+  if (!r) prctl(59, 0, 0, 0, 0);
+  printf("    syscall user dispatch: %s\n", e ? strerror(e) : "available");
+  return 0;
+}
+#if defined(__aarch64__)
+void l_gate(void);
+__asm__(".text\n.global l_gate\n.type l_gate, %function\nl_gate:\n\tsvc #0\n\tret\n");
+static void *volatile g_target = (void *)l_gate;
+static int l_stub_cost(void) {
+  enum { N = 1000000 };
+  long t = now_ns();
+  for (int i = 0; i < N; i++) {
+    register long x8 __asm__("x8") = __NR_getppid;
+    register long x0 __asm__("x0");
+    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+  }
+  long direct = now_ns() - t;
+  t = now_ns();
+  for (int i = 0; i < N; i++) {
+    register long x8 __asm__("x8") = __NR_getppid;
+    register long x0 __asm__("x0");
+    /* What a patched site and its stub do: spill 3 registers below a
+     * lowered stack pointer, load the target, call it, restore. */
+    __asm__ volatile("sub sp, sp, #32\n\t"
+                     "stp x16, x17, [sp]\n\t"
+                     "str x30, [sp, #16]\n\t"
+                     "ldr x16, %[tp]\n\t"
+                     "blr x16\n\t"
+                     "ldp x16, x17, [sp]\n\t"
+                     "ldr x30, [sp, #16]\n\t"
+                     "add sp, sp, #32\n\t"
+                     : "=r"(x0)
+                     : "r"(x8), [tp] "m"(g_target)
+                     : "memory", "x16", "x17", "x30");
+  }
+  long stub = now_ns() - t;
+  printf("    getppid: direct %ld ns, through a stub and an indirect gate %ld ns (+%ld ns)\n", direct / N, stub / N,
+         (stub - direct) / N);
+  return 0;
+}
+#else
+static int l_stub_cost(void) { printf("    (arm64 only)\n"); return 0; }
+#endif
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -1302,5 +1528,16 @@ int main(int argc, char **argv) {
   guarded("sleeping reads under a freeze", k_freeze_reads);
   guarded("mode-0000 tripwire directory", k_tripwire);
   guarded("pocket below a low executable", k_low_pocket);
+
+  printf("\n-- L. fourth review --\n");
+  guarded("O_PATH placeholder descriptor", l_opath);
+  guarded("socket placeholder sees last close", l_last_close);
+  guarded("resolution without symlinks", l_no_symlinks);
+  guarded("non-dumpable process", l_dumpable);
+  guarded("descriptor and credential passing", l_pass);
+  guarded("signalfd", l_signalfd);
+  guarded("real subreaper as pid 1", l_subreaper_pid1);
+  guarded("syscall user dispatch", l_sud);
+  guarded("stub with indirect gate cost", l_stub_cost);
   return 0;
 }
