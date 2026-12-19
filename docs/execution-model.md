@@ -207,7 +207,8 @@ of backend:
   nodes, `/storage`, `/system`, `/apex`, `/vendor`), with per-row behaviour
   flags (below for shared storage).
 - `generated`: content produced by the runtime (`/proc` views, `/sys` views,
-  cgroup files, `/etc/resolv.conf` from the bridge, `/etc/localtime`).
+  cgroup files, the few device nodes the container needs such as
+  `/dev/kmsg` and `/dev/console`).
   Nothing is owned there: each reader gets content computed from the
   current state.
 - `external`: a filesystem served by another process over the FUSE
@@ -465,8 +466,10 @@ token never appears in them (4.5).
     ioctl, fcntl, close, dup, the copy calls, socket I/O). Most of the
     time the kernel does all of their work, but a descriptor may be
     virtual (4.9), and only these syscalls can touch one.
-  Everything else (brk, anonymous mmap, futex wakes, sched_yield,
-  getrandom, madvise outside the runtime range) is never trapped.
+  Everything else (brk, private anonymous mmap, mprotect without
+  `PROT_EXEC`, futex wakes, sched_yield, getrandom, madvise outside the
+  runtime range) is never trapped; the filter tells these apart by
+  arguments (`MAP_SHARED`, `PROT_EXEC`, a descriptor, the runtime's range).
   There is no hand-written list: adding a syscall is adding a table row.
 - Each trap teaches the engine a syscall site, which is then patched
   (4.8). Engine syscalls then reach the engine without a trap; descriptor
@@ -620,13 +623,16 @@ All cases are resolved by the kernel; the runtime only steps in when the
 kernel says the path leaves its start point or enters another backend.
 
 **The container's fixed mount points are tripwires.** The mounts every
-container starts with (`/proc`, `/sys`, `/dev`, `/sdcard`,
-`/etc/resolv.conf` and the like) must be noticed however a path reaches
-them: absolute, relative, through `..`, or through a symlink such as
-`/etc/mtab -> /proc/self/mounts`. Their mount points are empty, never hold
-files of their own and are never unmounted, so each is made a real
-directory with mode 0000 (for a single file, its name is a symlink to a
-mode-0000 directory under `/.ayana`). The app has no capability that
+container starts with (`/proc`, `/sys`, `/dev`, `/sdcard` and the like)
+must be noticed however a path reaches them: absolute, relative, through
+`..`, or through a symlink such as `/etc/mtab -> /proc/self/mounts`. Their
+mount points are empty directories that never hold files of their own and
+are never unmounted, so each is made a real directory with mode 0000.
+Single files that Linux containers usually mount (`/etc/resolv.conf`,
+`/etc/hosts`, `/etc/hostname`, `/etc/localtime`) are not mounts at all
+here: they have fixed content that changes only on events, so the bridge
+writes them as real files in the image directory when the network or time
+zone changes. The app has no capability that
 overrides permissions, so the kernel stops any resolution there with
 EACCES (verified on the device through a symlink and by absolute path).
 Ordinary directories and files never cause EACCES: their real mode always
@@ -962,8 +968,8 @@ Constraints on the engine, and why:
 
 What a distribution needs beyond the image, as data:
 - user database entries so names resolve (root, the default user);
-- `/etc/resolv.conf`, `/etc/hosts`, `/etc/localtime` (following the Android
-  time zone) as `generated` rows;
+- `/etc/resolv.conf`, `/etc/hosts`, `/etc/hostname`, `/etc/localtime`
+  (following the Android time zone), written by the bridge as real files;
 - the init choice: none (sessions only) or a real init as virtual pid 1
   (systemd runs unmodified on the emulated cgroup, mount, pid and notify
   interfaces, plus `/dev/kmsg`, `/dev/console` and an empty device-event
@@ -976,8 +982,8 @@ What a distribution needs beyond the image, as data:
 --------------------------------------------------------------------------
 ## 6. Bridge (Android side, Kotlin) and helpers
 
-- DNS servers of the active network -> generated `/etc/resolv.conf`, updated
-  on network change.
+- DNS servers of the active network -> `/etc/resolv.conf` (a real file),
+  rewritten on network change.
 - Storage: one number shown to the user (available space). Before package
   installs an apt hook compares apt's own size estimate with the space
   Android can provide and stops with a notice in Ayana if it does not fit; a
@@ -1047,7 +1053,7 @@ virtual (principle 11); nothing shows the runtime.
 | `/proc/<pid>/maps`, `smaps`, `numa_maps`, `map_files` | generated: runtime range removed, runtime-mapped program files under their virtual paths |
 | `/proc/<pid>/status`, `stat` | generated: virtual numbers, `Seccomp`/`Seccomp_filters` as the program set them, `TracerPid` virtual, signal masks virtual, `NSpid` |
 | `/proc/<pid>/exe`, `cmdline`, `environ`, `comm`, `auxv` | from the runtime's record of the program |
-| `/proc/<pid>/fd`, `fdinfo` | reserved descriptors removed; paths reverse-translated |
+| `/proc/<pid>/fd`, `fdinfo` | reserved descriptors removed; virtual descriptors shown as the files they stand for; paths reverse-translated |
 | `/proc/<pid>/limits`, getrlimit | reserved descriptors excluded; virtual `RLIMIT_CPU` |
 | `/proc/<pid>/mountinfo`, `mounts`, `cgroup`, `ns/*`, `root`, `cwd` | from the namespace objects |
 | `/proc/<pid>/task/` | the program's threads (the runtime has none of its own) |
@@ -1310,17 +1316,18 @@ the container's control or has no emulation that would be correct.
 | ICMP datagram socket | allowed; raw: denied |
 | Debian 13 with the prototype | bash, perl, python3 (threads), git over HTTPS, apt update, apt install of 52 packages, dpkg reinstall, ldconfig (static) |
 
-Fourth review, device probe L pending (verified on a host): `O_PATH`
-descriptors refuse read and write with EBADF; the owner's end of a socket
-pair reads end-of-file exactly when the last copy of the other end is
-gone, also when its last holder is SIGKILLed; `RESOLVE_NO_SYMLINKS` fails
-with ELOOP through a symlink; descriptors and credentials pass through
-`SCM_RIGHTS`/`SCM_CREDENTIALS`; `signalfd` reports the sender; a real
-subreaper receives the orphans of its subtree. To be measured on the
-device: whether a non-dumpable process locks out tracing and memory
-reading (it does not on the host, which runs as root), whether syscall
-user dispatch exists on the device's kernel, and the cost of a stub with
-an indirect call to the gate.
+Fourth review, verified on the device: `O_PATH` descriptors refuse read and
+write with EBADF; the owner's end of a socket pair reads end-of-file
+exactly when the last copy of the other end is gone, also when its last
+holder is SIGKILLed; `RESOLVE_NO_SYMLINKS` fails with ELOOP through a
+symlink; descriptors and credentials pass through
+`SCM_RIGHTS`/`SCM_CREDENTIALS` (the credentials carry the real uid,
+10515); `signalfd` reports the sender; a real subreaper receives the
+orphans of its subtree; a process that declares itself non-dumpable
+cannot be seized, read or have a descriptor taken even by its parent, so
+the virtual flag (3.2) is required; syscall user dispatch is absent
+(EINVAL); a stub with an indirect call to the gate costs nothing
+measurable (199 ns direct, 180 ns through the stub: within noise).
 
 Second review, verified on the device: user xattrs refused on FIFOs and
 socket files; atomic name exchange into a link works; all threads of a

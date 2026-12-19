@@ -208,13 +208,14 @@ in stages (a count, then a pointer). *Rejected:* testing a counter in
 every stub - a branch on every call for a rare condition; ptrace syscall
 interception while virtual descriptors exist - tens of microseconds per
 call; the kernel's syscall user dispatch (made for Wine) - per thread, not
-per process, traps every syscall once switched on, and believed absent on
-the device's kernel (device probe L).
+per process, traps every syscall once switched on, and absent on the
+device's kernel (verified: EINVAL). The stub with the indirect call costs
+nothing measurable on the device (within noise of a direct syscall).
 
 **B19. Placeholder kinds [4.9].** A descriptor with an owner process is
 one end of a socket to the owner: the kernel counts its copies across
 fork, dup, passing and death, and the owner reads end-of-file at the last
-close (verified on a host, device probe L), so release on last close is
+close (verified on the device), so release on last close is
 exact without any tracking or tracing (an addition here; the review used
 an empty `O_PATH` for these). Readiness is native, so `epoll` (edge
 triggered, nested) is the kernel's own. A descriptor served by the runtime
@@ -426,6 +427,15 @@ would freeze such monitors on their first sample. Found in this review
 into the real file on every `lseek` - lseek and pread are descriptor
 syscalls anyway, so the virtual descriptor is the simpler, exact form.
 
+**C26. Files that containers usually mount one by one (`/etc/resolv.conf`,
+`/etc/hosts`, `/etc/hostname`, `/etc/localtime`) are real files written by
+the bridge [4.6].** Their content changes only on events (network, time
+zone), so they need no mount; that removed the only reason for a second
+kind of tripwire (a symlink to a mode-0000 directory for single files).
+Like Docker, a program's own edits last until the next such event.
+*Rejected:* generated mounts for them - an extra mechanism for files that
+change a few times a day.
+
 **C24. inotify and fanotify on `generated` and `external` files are served
 by their owners [4.9].** The kernel sees no change there, so watches would
 never fire; systemd watches `cgroup.events` this way. Not covered by the
@@ -466,7 +476,7 @@ interfaces [5a].** A4 and A2. It also needs `/dev/kmsg`, `/dev/console`
 and a device-event netlink socket, or it waits for devices that never
 appear (found in an outside review). A pid 1 is made a real child
 subreaper, so the kernel itself hands it the orphans of its namespace
-(verified on a host, device probe L); that requires the namespace in one
+(verified on the device); that requires the namespace in one
 real process tree, hence one engine for such a container (E3). *Rejected:*
 a compatible `systemctl` first - would be thrown away; leaving systemd
 out; emulating reparenting across engines - possible, but more code for
@@ -477,7 +487,9 @@ separate engines would not protect its sessions.
 sudo, dbus and browsers clear it at start; in the real kernel that stops
 other processes of the app from tracing or reading them, which would
 silently disable death cleanup, snapshots and debuggers for exactly those
-programs. Found in an outside review; device probe L checks the effect.
+programs. Found in an outside review; verified on the device: a
+non-dumpable process cannot be seized, read or have a descriptor taken,
+even by its own parent.
 *Rejected:* passing it through - breaks D1, E4 and F2 for security-minded
 programs.
 
