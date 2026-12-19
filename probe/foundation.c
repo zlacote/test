@@ -57,6 +57,11 @@
  *      /proc/self/fd/N; a socket's 64-bit cookie seen through a passed copy;
  *      descriptors kept alive inside a socket that nobody reads (a
  *      descriptor store); writing one word into another process's memory.
+ *   S. eighth round: a socket's cookie after its peer was killed; binding
+ *      and connecting a unix socket through /proc/self/fd/<dir>/<name>
+ *      (paths over 108 bytes); whether an own seccomp filter needs the
+ *      no-new-privileges flag; reading a running thread's address by
+ *      putting it on the reader's CPU.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -2281,6 +2286,124 @@ static int r_poke_word(void) {
   return 0;
 }
 
+/* ---------------- S. eighth round ---------------- */
+static int s_cookie_dead_peer(void) {
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) return errno;
+  uint64_t before = 0, after = 0;
+  socklen_t l = sizeof before;
+  getsockopt(sp[0], SOL_SOCKET, SO_COOKIE, &before, &l);
+  pid_t c = fork();
+  if (c == 0) { close(sp[0]); pause(); _exit(0); }
+  close(sp[1]);
+  kill(c, SIGKILL);
+  waitpid(c, 0, 0);
+  struct pollfd pf = {sp[0], POLLIN, 0};
+  poll(&pf, 1, 1000);
+  l = sizeof after;
+  int e = getsockopt(sp[0], SOL_SOCKET, SO_COOKIE, &after, &l) ? errno : 0;
+  printf("    after the peer's owner was killed: poll shows %s; cookie %s\n", pf.revents & POLLHUP ? "hang-up" : "no hang-up",
+         e ? strerror(e) : after == before ? "unchanged" : "changed");
+  close(sp[0]);
+  return 0;
+}
+static int s_unix_via_dirfd(void) {
+  char d[1300];
+  snprintf(d, sizeof d, "%s/s-sockdir", dir);
+  mkdir(d, 0700);
+  int dfd = open(d, O_PATH | O_DIRECTORY);
+  if (dfd < 0) return errno;
+  struct sockaddr_un a = {.sun_family = AF_UNIX};
+  snprintf(a.sun_path, sizeof a.sun_path, "/proc/self/fd/%d/sock", dfd);
+  char unlinkp[1400];
+  snprintf(unlinkp, sizeof unlinkp, "%s/sock", d);
+  unlink(unlinkp);
+  int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+  int eb = bind(srv, (struct sockaddr *)&a, sizeof a) ? errno : 0;
+  if (!eb) listen(srv, 1);
+  int cl = socket(AF_UNIX, SOCK_STREAM, 0);
+  struct sockaddr_un b = {.sun_family = AF_UNIX};
+  snprintf(b.sun_path, sizeof b.sun_path, "%s", unlinkp);
+  int ec = strlen(unlinkp) < sizeof b.sun_path ? (connect(cl, (struct sockaddr *)&b, sizeof b) ? errno : 0) : ENAMETOOLONG;
+  struct sockaddr_un g;
+  socklen_t gl = sizeof g;
+  memset(&g, 0, sizeof g);
+  getsockname(srv, (struct sockaddr *)&g, &gl);
+  struct stat st;
+  int isock = stat(unlinkp, &st) == 0 && S_ISSOCK(st.st_mode);
+  printf("    bind through /proc/self/fd/<dir>/sock: %s; socket file created in the directory: %s; connect by its real path: %s; the socket reports its name as \"%s\"\n",
+         eb ? strerror(eb) : "ok", isock ? "yes" : "no", ec ? strerror(ec) : "ok", g.sun_path);
+  close(cl);
+  close(srv);
+  close(dfd);
+  unlink(unlinkp);
+  return 0;
+}
+static int s_nnp(void) {
+  pid_t c = fork();
+  if (c == 0) {
+    int before = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+    struct sock_filter f[] = {BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW)};
+    struct sock_fprog p = {1, f};
+    int e1 = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p) ? errno : 0;
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    int e2 = syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p) ? errno : 0;
+    int after = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
+    printf("    no-new-privileges at start: %d; own filter without it: %s; with it: %s; flag afterwards: %d\n", before,
+           e1 ? strerror(e1) : "ok", e2 ? strerror(e2) : "ok", after);
+    _exit(0);
+  }
+  waitpid(c, 0, 0);
+  return 0;
+}
+static volatile int s_spin_stop;
+static volatile pid_t s_spin_tid;
+static void *s_spin(void *a) {
+  (void)a;
+  s_spin_tid = (pid_t)syscall(SYS_gettid);
+  while (!s_spin_stop) {}
+  return 0;
+}
+static int s_cosched(void) {
+  pthread_t t;
+  pthread_create(&t, 0, s_spin, 0);
+  while (!s_spin_tid) usleep(1000);
+  usleep(50000);
+  char path[96], buf[256];
+  snprintf(path, sizeof path, "/proc/self/task/%d/syscall", s_spin_tid);
+  int fd = open(path, O_RDONLY);
+  ssize_t n = fd >= 0 ? pread(fd, buf, sizeof buf - 1, 0) : -1;
+  buf[n > 0 ? n : 0] = 0;
+  int before_running = !strncmp(buf, "running", 7);
+  /* put the spinning thread and this thread on this thread's CPU */
+  int cpu = sched_getcpu();
+  cpu_set_t one, old_me, old_it;
+  CPU_ZERO(&one);
+  CPU_SET(cpu, &one);
+  sched_getaffinity(0, sizeof old_me, &old_me);
+  sched_getaffinity(s_spin_tid, sizeof old_it, &old_it);
+  int e1 = sched_setaffinity(0, sizeof one, &one) ? errno : 0;
+  int e2 = sched_setaffinity(s_spin_tid, sizeof one, &one) ? errno : 0;
+  sched_yield();
+  int seen = 0, tries = 0;
+  for (; tries < 100 && !seen; tries++) {
+    n = pread(fd, buf, sizeof buf - 1, 0);
+    buf[n > 0 ? n : 0] = 0;
+    if (n > 0 && strncmp(buf, "running", 7)) seen = 1;
+  }
+  sched_setaffinity(s_spin_tid, sizeof old_it, &old_it);
+  sched_setaffinity(0, sizeof old_me, &old_me);
+  s_spin_stop = 1;
+  pthread_join(t, 0);
+  if (fd >= 0) close(fd);
+  buf[strcspn(buf, "\n")] = 0;
+  char *last = strrchr(buf, ' ');
+  printf("    spinning thread: %s alone; sharing this CPU (pinning: %s, %s): address %s after %d read(s)\n",
+         before_running ? "running" : "not running", e1 ? strerror(e1) : "ok", e2 ? strerror(e2) : "ok",
+         seen ? (last ? last + 1 : buf) : "never seen", tries);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
 #if defined(__aarch64__)
@@ -2411,5 +2534,11 @@ int main(int argc, char **argv) {
   guarded("reopen through /proc/self/fd", r_fd_reopen);
   guarded("socket cookie; descriptor store", r_cookie_store);
   guarded("write a word into another process", r_poke_word);
+
+  printf("\n-- S. eighth round --\n");
+  guarded("cookie after the peer died", s_cookie_dead_peer);
+  guarded("unix socket via directory fd", s_unix_via_dirfd);
+  guarded("own filter and no-new-privs", s_nnp);
+  guarded("running thread read on shared CPU", s_cosched);
   return 0;
 }

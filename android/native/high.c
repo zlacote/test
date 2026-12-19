@@ -4,8 +4,10 @@
  * reserved window (2 GB) as zero-initialised data, so the kernel maps the
  * window at exec, before the vDSO or anything else can land in it. It
  * touches the first and last page of the window, checks in
- * /proc/self/maps that no other mapping lies inside it, prints one line and
- * exits with 0 only if everything held.
+ * /proc/self/maps that no other mapping lies inside it, prints one line
+ * (with where the kernel put the program break, which follows the
+ * executable the kernel ran, i.e. the runtime) and exits with 0 only if
+ * everything held.
  */
 #define WINDOW (2UL << 30)
 
@@ -60,7 +62,15 @@ void _start(void) {
   }
   static char out[200];
   long k = put(out, "fixed-address executable ran at 0x7f00000000; 2 GB window mapped with the image: ");
-  k += put(out + k, fd < 0 ? "maps unreadable\n" : intruders ? "OTHER MAPPING INSIDE\n" : "ok\n");
+  k += put(out + k, fd < 0 ? "maps unreadable" : intruders ? "OTHER MAPPING INSIDE" : "ok");
+  /* where the kernel starts the program break for this executable */
+  unsigned long brk0 = (unsigned long)sys4(214, 0, 0, 0, 0);
+  k += put(out + k, "; kernel's brk starts at 0x");
+  char hx[17];
+  for (int i = 15; i >= 0; i--, brk0 >>= 4) hx[i] = "0123456789abcdef"[brk0 & 15];
+  hx[16] = 0;
+  k += put(out + k, hx);
+  k += put(out + k, "\n");
   sys4(64, 1, (long)out, k, 0);
   sys4(94, fd < 0 || intruders, 0, 0, 0);
   for (;;) {}
