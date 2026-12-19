@@ -52,6 +52,11 @@
  *      memory back by reading it, and running one syscall inside a stopped
  *      process with ptrace (how the keeper can ask a process to page its
  *      memory out).
+ *   R. seventh round: which syscall another thread of a process is in, read
+ *      without stopping it; reopening a pipe and a deleted file through
+ *      /proc/self/fd/N; a socket's 64-bit cookie seen through a passed copy;
+ *      descriptors kept alive inside a socket that nobody reads (a
+ *      descriptor store); writing one word into another process's memory.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -1818,8 +1823,9 @@ static int pac_mode(int argc, char **argv) {
     return 0;
   }
   if (!strcmp(argv[1], "--pac-off-sign") || !strcmp(argv[1], "--pac-off-auth")) {
-    long r = prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 15UL, 0UL, 0, 0);
-    if (argv[1][9] == 's') {
+    long r = prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 15UL, 0UL, 0UL, 0UL);
+    if (r) r = errno;
+    if (!strcmp(argv[1], "--pac-off-sign")) {
       uint64_t v = pac_sign(PAC_PTR, PAC_MOD);
       FILE *f = fopen(argv[2], "w");
       if (f) { fprintf(f, "%llx %ld\n", (unsigned long long)v, r); fclose(f); }
@@ -2031,7 +2037,7 @@ static int q_pac_off(void) {
   snprintf(hex, sizeof hex, "%llx", v);
   int auth = run_self(self, "--pac-off-auth", hex);
   printf("    keys enabled after a plain exec: 0x%x; switching them off: %s; pointer signed with keys off: %s; checked in a new exec with keys off: %s\n",
-         keys_after_exec, r == 0 ? "ok" : "refused", v == PAC_PTR ? "unchanged" : "changed",
+         keys_after_exec, r == 0 ? "ok" : r == -2 ? "no answer" : strerror((int)r), v == PAC_PTR ? "unchanged" : "changed",
          auth == 0 ? "valid" : auth < 0 ? "killed by a signal" : "invalid");
   return 0;
 }
@@ -2108,6 +2114,172 @@ static int q_inject(void) {
   return 0;
 }
 #endif
+
+/* ---------------- R. seventh round ---------------- */
+static volatile int r_spin_stop;
+static void *r_spin(void *a) { (void)a; while (!r_spin_stop) {} return 0; }
+static void *r_block(void *a) { char c; if (read(*(int *)a, &c, 1) < 0) {} return 0; }
+static int r_task_syscall(void) {
+  int p[2];
+  if (pipe(p)) return errno;
+  pthread_t t1, t2;
+  pthread_create(&t1, 0, r_spin, 0);
+  pthread_create(&t2, 0, r_block, &p[0]);
+  usleep(100000);
+  char dirp[64];
+  snprintf(dirp, sizeof dirp, "/proc/self/task");
+  DIR *d = opendir(dirp);
+  struct dirent *e;
+  int shown = 0;
+  while (d && (e = readdir(d)) && shown < 4) {
+    if (e->d_name[0] == '.' || atoi(e->d_name) == (int)syscall(SYS_gettid)) continue;
+    char path[128], buf[256] = "";
+    snprintf(path, sizeof path, "/proc/self/task/%s/syscall", e->d_name);
+    int fd = open(path, O_RDONLY);
+    ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+    if (fd >= 0) close(fd);
+    if (n > 0) { buf[n] = 0; buf[strcspn(buf, "\n")] = 0; }
+    /* print only the syscall number and the last field (user pc) */
+    char *last = strrchr(buf, ' ');
+    printf("    other thread %s: %s\n", e->d_name, n < 0 ? strerror(errno) : !strncmp(buf, "running", 7) ? "running" :
+           (snprintf(path, sizeof path, "syscall %.*s, user pc %s", (int)strcspn(buf, " "), buf, last ? last + 1 : "?"), path));
+    shown++;
+  }
+  if (d) closedir(d);
+  r_spin_stop = 1;
+  if (write(p[1], "x", 1) != 1) {}
+  pthread_join(t1, 0);
+  pthread_join(t2, 0);
+  close(p[0]);
+  close(p[1]);
+  return 0;
+}
+static int r_fd_reopen(void) {
+  int p[2];
+  if (pipe(p)) return errno;
+  if (write(p[1], "pipe-ok", 7) != 7) return WRONG;
+  char path[64], buf[16] = "";
+  snprintf(path, sizeof path, "/proc/self/fd/%d", p[0]);
+  int fd = open(path, O_RDONLY);
+  ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+  int e1 = fd < 0 ? errno : 0;
+  if (fd >= 0) close(fd);
+  if (n > 0) buf[n] = 0;
+  char file[1300];
+  snprintf(file, sizeof file, "%s/r-deleted", dir);
+  int f = open(file, O_CREAT | O_TRUNC | O_RDWR, 0600);
+  if (write(f, "gone-ok", 7) != 7) return WRONG;
+  unlink(file);
+  snprintf(path, sizeof path, "/proc/self/fd/%d", f);
+  int g = open(path, O_RDONLY);
+  char buf2[16] = "";
+  ssize_t n2 = g >= 0 ? read(g, buf2, sizeof buf2 - 1) : -1;
+  int e2 = g < 0 ? errno : 0;
+  if (g >= 0) close(g);
+  if (n2 > 0) buf2[n2] = 0;
+  close(f);
+  close(p[0]);
+  close(p[1]);
+  printf("    reopen a pipe through /proc/self/fd: %s; a deleted file: %s\n", e1 ? strerror(e1) : buf, e2 ? strerror(e2) : buf2);
+  return 0;
+}
+#ifndef SO_COOKIE
+#define SO_COOKIE 57
+#endif
+static int r_cookie_store(void) {
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) return errno;
+  uint64_t c0 = 0, c1 = 0, cd = 0;
+  socklen_t l = sizeof c0;
+  int e = getsockopt(sp[0], SOL_SOCKET, SO_COOKIE, &c0, &l) ? errno : 0;
+  l = sizeof c1;
+  getsockopt(sp[1], SOL_SOCKET, SO_COOKIE, &c1, &l);
+  int d = dup(sp[0]);
+  l = sizeof cd;
+  getsockopt(d, SOL_SOCKET, SO_COOKIE, &cd, &l);
+  printf("    socket cookie: %s; the two ends differ: %s; a copy of an end has the same: %s\n", e ? strerror(e) : "ok",
+         c0 != c1 ? "yes" : "no", cd == c0 ? "yes" : "no");
+  close(d);
+  /* descriptor store: 1000 descriptors parked in a socket nobody reads,
+   * 250 per message */
+  int vault[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, vault)) return errno;
+  int parked = 0, err = 0;
+  for (int msg = 0; msg < 4 && !err; msg++) {
+    int fds[250];
+    for (int i = 0; i < 250; i++) {
+      int a[2];
+      if (socketpair(AF_UNIX, SOCK_STREAM, 0, a)) { err = errno; for (int k = 0; k < i; k++) close(fds[k]); break; }
+      close(a[0]);
+      fds[i] = a[1];
+    }
+    if (err) break;
+    char cb[CMSG_SPACE(sizeof fds)];
+    struct msghdr m = {0};
+    struct iovec io = {&msg, sizeof msg};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = cb;
+    m.msg_controllen = sizeof cb;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof fds);
+    memcpy(CMSG_DATA(c), fds, sizeof fds);
+    if (sendmsg(vault[0], &m, MSG_DONTWAIT) < 0) err = errno;
+    else parked += 250;
+    for (int i = 0; i < 250; i++) close(fds[i]);
+  }
+  int got = 0;
+  for (;;) {
+    int idx;
+    char cb[CMSG_SPACE(sizeof(int) * 250)];
+    struct msghdr m = {0};
+    struct iovec io = {&idx, sizeof idx};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = cb;
+    m.msg_controllen = sizeof cb;
+    if (recvmsg(vault[1], &m, MSG_DONTWAIT) < 0) break;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    if (c && c->cmsg_type == SCM_RIGHTS) {
+      int n = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+      for (int i = 0; i < n; i++) { int fd; memcpy(&fd, CMSG_DATA(c) + i * sizeof(int), sizeof fd); close(fd); got++; }
+    }
+  }
+  close(vault[0]);
+  close(vault[1]);
+  printf("    descriptor store: parked %d (stopped by: %s), taken back %d\n", parked, err ? strerror(err) : "nothing", got);
+  close(sp[0]);
+  close(sp[1]);
+  return 0;
+}
+static int r_poke_word(void) {
+  volatile uint64_t *w = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  *w = 1;
+  int p[2];
+  if (pipe(p)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    long t = now_ns();
+    while (*w == 1 && now_ns() - t < 2000000000L) {}
+    char r = *w == 2 ? 'y' : 'n';
+    if (write(p[1], &r, 1) != 1) _exit(1);
+    _exit(0);
+  }
+  usleep(50000);
+  uint64_t two = 2;
+  struct iovec lv = {&two, sizeof two}, rv = {(void *)w, sizeof two};
+  ssize_t n = process_vm_writev(c, &lv, 1, &rv, 1, 0);
+  int e = n < 0 ? errno : 0;
+  char r = '?';
+  struct pollfd pf = {p[0], POLLIN, 0};
+  if (poll(&pf, 1, 3000) > 0 && read(p[0], &r, 1) != 1) r = '?';
+  waitpid(c, 0, 0);
+  printf("    one word written into another process's memory: %s; it saw the change: %s\n", e ? strerror(e) : "ok",
+         r == 'y' ? "yes" : "no");
+  return 0;
+}
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
@@ -2233,5 +2405,11 @@ int main(int argc, char **argv) {
   guarded("pointer authentication switched off", q_pac_off);
   guarded("syscall injected; swap-in from outside", q_inject);
 #endif
+
+  printf("\n-- R. seventh round --\n");
+  guarded("another thread's syscall, read live", r_task_syscall);
+  guarded("reopen through /proc/self/fd", r_fd_reopen);
+  guarded("socket cookie; descriptor store", r_cookie_store);
+  guarded("write a word into another process", r_poke_word);
   return 0;
 }
