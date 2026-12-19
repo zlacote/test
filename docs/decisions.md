@@ -71,10 +71,11 @@ time.
 syscall sites in memory (the accelerator) [principle 9, 4.8].** The author
 judged a translator-only base too slow. Each site of a syscall the engine
 handles is replaced by a branch to a stub, so the syscall reaches the
-engine for tens of nanoseconds instead of a 0.7 us trap; sites of
-descriptor syscalls get stubs that call through a switchable pointer
-(B18); sites of all other syscalls are never touched (they are not
-trapped at all, B12). The
+engine for tens of nanoseconds instead of a 0.7 us trap; every stub calls
+through the process's dispatch table (B20), whose entry for a pure
+byte-transfer descriptor syscall leads straight to the kernel (B18);
+sites of all other syscalls are never touched (they are not trapped at
+all, B12). The
 translator stays the reference and covers what cannot be patched (32-bit
 Thumb code, code generated at run time). Both call the same
 engine, so there is one truth. Proposed in an outside review; the author
@@ -96,13 +97,12 @@ prepared and made executable at another address (an anonymous page may
 become executable after writing; a written file-backed page may not,
 verified), then moved over the original in one `mremap` (verified on a
 host with a second thread executing the page during 2000 swaps). Stubs
-are part of the cache file, after the library's code, so the branch
-distance is the same in every process; for executables fixed at a low
-address they sit just below them. The stub moves the stack pointer down 32
-bytes (arm64 has no red zone), saves the three registers it needs, calls
-the engine and restores them; the trampoline (4.4) can undo it for a
-signal arriving inside the stub, and a broken stack pointer falls back to
-the trap path.
+are part of the cache file, mapped at a fixed distance from the library,
+so the branch distance is the same in every process (B22). The stub moves
+the stack pointer down 32 bytes (arm64 has no red zone), saves the three
+registers it needs, calls the dispatch entry and restores them; the
+trampoline (4.4) can undo it for a signal arriving inside the stub, and a
+broken stack pointer falls back to the trap path.
 *Rejected:* a rebuilt glibc calling the engine (the earlier accelerator) -
 needs a build per distribution and version, has a window after every libc
 update, leaves a libc on disk that differs from its package (`dpkg
@@ -141,9 +141,19 @@ children died (status 159) until SIGSYS could not be blocked.
 free. *Rejected:* emulating `clone3` - more code for nothing a program can
 observe.
 
-**B6. Handler on the alternate stack, then a per-thread runtime stack
-[4.3].** A trap on a 2 KB thread stack crashes without it (measured); Go
-threads have small stacks and their own alternate stacks.
+**B6. The runtime owns every thread's real alternate signal stack; the
+handler then moves to a per-thread runtime stack [4.3].** A trap on a
+2 KB thread stack crashes without an alternate stack (measured). The
+earlier rule used the program's alternate stack when it had one, which
+left a gap: a thread before its runtime set one up, a program that
+disabled its own, or deep recursion near the end of a stack would crash
+on a trap where Linux performs the syscall with no stack at all. Now the
+engine, which creates every thread (B21), gives each its own alternate
+stack from the runtime's window (B22), every runtime-held signal uses
+`SA_ONSTACK`, and the program's `sigaltstack` is virtual; the trampoline
+builds the program's frames where Linux would (B24). Proposed in an
+outside review. *Rejected:* relying on the program's alternate stack -
+the gap above.
 
 **B7. Platform-killed syscalls with a program-side fallback answer ENOSYS;
 the rest are emulated [11].** `set_robust_list` and `rseq` are pure
@@ -155,9 +165,25 @@ architectures [4.2].** 32-bit programs run on the reference device; without
 the arm table their syscalls would pass untranslated (wrong paths, wrong
 identities). *Rejected:* ignoring 32-bit.
 
-**B9. Program seccomp filters are patched to let the gate through [4.2].**
-Otherwise a browser sandbox or a systemd service filter would kill the
-runtime's own emulation work.
+**B9. A program's seccomp filter is installed in the kernel with a first
+rule that allows the gate, and is also run by the runtime for every
+syscall that reaches the runtime [4.2].** The first rule is needed, or a
+browser sandbox or a systemd service filter would kill the runtime's own
+work. But that alone (the previous version of this entry) let the
+program's policy be bypassed: the kernel applies the strongest action of
+all filters, so the runtime's TRAP beat the program's ERRNO, USER_NOTIF
+and TRACE for every engine syscall (systemd's `SystemCallFilter=~@mount`
+would not stop `mount`), and every patched site reaches the kernel through
+the allowed gate, so the program's filter saw none of them. Running the
+same BPF program in the runtime, with the `seccomp_data` the kernel
+would build (the site as instruction pointer), makes every verdict exact;
+the kernel's copy still decides the untrapped syscalls of unpatched code,
+natively. The program's own TRAP arrives with the program's data (newest
+filter wins, verified) and goes to the program, as on Linux. Found in an
+outside review. *Rejected:* rewriting the program's filter into one
+combined with the runtime's - the runtime's rules must not be subject to
+the program's, and the combined program would still be outranked;
+refusing program filters - A2.
 
 **B10. Every exec goes through the runtime; the state token travels on a
 reserved descriptor [4.5].** A program not loaded by the runtime inherits
@@ -173,8 +199,15 @@ environment [2.3].** It contains '=' and changes on every app update.
 classes: engine syscalls and descriptor syscalls; everything else runs
 untrapped [4.2].** Descriptor syscalls (every call that takes or produces
 a descriptor) must be visible because a descriptor may be virtual (B18).
-After their first trap their sites are patched and go through a pointer
-that, without virtual descriptors, leads straight to the kernel: a few
+After their first trap their sites are patched and go through a dispatch
+entry that, for pure byte transfer without virtual descriptors, leads
+straight to the kernel: a few nanoseconds. Every file-backed mapping and
+every call that changes mappings at an address the program names (`mmap`
+with `MAP_FIXED`, `munmap`, `mremap`, `mprotect`, `madvise`) are engine
+syscalls (B22): ld.so reserves a library's span with a read-only file
+mapping before anything executable appears, and only then can the stub
+block be placed (found in an outside review); and only the engine knows
+where the runtime's memory lies. Once patched they cost tens of
 nanoseconds. Not a hand-written list: the table that describes syscall
 arguments (needed in any design) decides.
 History: (1) a selective list with argument checks; (2) "trap everything,
@@ -196,15 +229,24 @@ moves them to 0, 1, 2 with `dup2` on the first redirection; restarting an
 interrupted timed socket call - the kernel restarts the timeout from zero.
 
 **B18. Virtual descriptors: kernel-held placeholders, a per-process table
-and two switchable pointers in the patched stubs [4.9].** One concept
+and switchable dispatch entries (two switchable pointers before B20)
+[4.9].** One concept
 covers what were four separate problems (writable generated files, files
 of external owners, nested-network sockets, sockets with timeouts; plus
-`signalfd` with translated numbers). The pointers are switched when the
+`signalfd` with translated numbers). The entries are switched when the
 first virtual descriptor appears and back when the last goes, so the hot
 path has no test (the kernel's "static key" technique); management calls
-(close, dup, fcntl) go through the engine while the pointers are switched,
-so the table never drifts from the kernel's. Proposed in an outside review
-in stages (a count, then a pointer). *Rejected:* testing a counter in
+(close, dup, fcntl) go through the engine while the entries are switched,
+so the table never drifts from the kernel's. Only pure byte transfer
+(read, write and their variants, lseek, the sync calls, ftruncate,
+fallocate, the copy calls, `sendto`/`recvfrom` without an address) can go
+straight to the kernel; every other descriptor syscall returns or
+changes something virtual (`fstat` identities, `getdents64` hiding the
+store, `SO_PEERCRED`, socket paths, `F_GETLK` and `TIOCGPGRP` numbers) and
+is decided by the table's columns (the earlier text put `ioctl` and
+`fcntl` on the direct path unconditionally; found in an outside review).
+Proposed in an outside review in stages (a count, then a pointer).
+*Rejected:* testing a counter in
 every stub - a branch on every call for a rare condition; ptrace syscall
 interception while virtual descriptors exist - tens of microseconds per
 call; the kernel's syscall user dispatch (made for Wine) - per thread, not
@@ -225,18 +267,119 @@ silently succeed; `O_PATH` for pollable objects - the kernel refuses it in
 `epoll`, and Ayana would have to reimplement `epoll`; tracking last close
 in shared state - a SIGKILLed holder never decrements, so it would need
 the keeper.
+Additions from the fifth review: the socket placeholder carries only
+lifetime and readiness; requests go over the calling thread's own
+connection to the owner, because replies on a descriptor shared by
+threads or by a forked child could be read by the wrong caller (found in
+an outside review). A regular external file is kept permanently ready,
+as Linux reports regular files (also from the review). Found here: the
+kernel reports an `O_PATH` placeholder as invalid in `poll` (verified),
+so `poll` and `select` of a process with virtual descriptors go to the
+engine; generated files that Linux makes pollable (`/sys`, cgroup files,
+`mountinfo`, `/proc/sys`; systemd waits on them) and generated
+descriptions shared with another process (fork, `SCM_RIGHTS`,
+`pidfd_getfd`) are served by the keeper through a socket placeholder,
+because only then are the change notification and the shared offset
+exact. A description becomes keeper-served at the moment it is shared or
+first polled, so the common case (a program reading `/proc` files)
+costs no request.
+
+**B20. One dispatch table per process; every stub looks up the number in
+x8; a header page at a fixed address points to it [4.8].** glibc 2.41
+(Debian 13) sends every cancellable syscall through one shared function
+with one `svc` (verified in CI: `read`, `openat`, `close`, `ppoll` all
+branch to it). A stub chosen by the first syscall seen at a site (the
+previous design: engine stub or descriptor stub, and a special rule for
+"variable" sites) would have sent an `openat` the way of a `read` -
+almost all I/O goes through that one site. A table indexed by the number
+is one mechanism for every site, and the conditions that used to be
+separate pointers (virtual descriptors, B18), and the new ones (a program
+filter, B9; the descriptor limit, B23; translated numbers) are entries
+in it. Stubs read the table's address from a header page at a fixed
+address with fixed offsets, so cache files survive app updates (a format
+number triggers regeneration from the learned site list). Proposed in an
+outside review. *Rejected:* stubs per syscall class - wrong for shared
+sites; a test of the number inside each class stub - a branch on every
+call and still a list of special cases; entry addresses stored in the
+cache file - stale after every app update.
+
+**B21. The engine creates processes and threads itself; children never
+return through a stub [4.8].** The stub keeps three registers on the
+program's stack and restores them on return. A new thread starts on a new
+stack, where nothing was saved; a `vfork` child runs on the parent's
+stack and may overwrite the parent's saved registers (found in an outside
+review). So the engine performs `clone`, `fork` and `vfork`: a child
+starts in the runtime on a fresh runtime stack, gets its alternate stack
+(B6) and jumps to the program with exactly the registers it asked for; a
+`vfork` parent's return state stays in its thread slot, out of the
+child's reach. `rt_sigreturn` is never trapped, so never patched.
+*Rejected:* letting the kernel return the child through the stub - the
+two failures above.
+
+**B22. All of the runtime's memory is in one window that is part of the
+runtime's image; stub blocks sit before and after library spans; every
+call that can reach them is an engine syscall [4.5, 4.8].** The engine's
+heap and stacks need a home that `maps` can hide and snapshots can skip
+(proposed in an outside review: a reserved window around the runtime).
+Found here: a window mapped by the runtime after it starts can find the
+vDSO inside it, because the top-down mapping area starts at a point
+randomised over tens of gigabytes on a 39-bit address space; as zero-
+initialised data in the runtime's own image, the window is mapped by the
+kernel at exec before anything else (the fixed-address probe carries a
+2 GB window and checks it). Found here as well: a branch reaches 128 MB,
+and libraries such as libLLVM, libxul and Chromium are larger, so a
+large span gets a second stub block before it; only code over 256 MB has
+sites out of reach, which keep trapping. The main program's block goes
+before it, because its heap grows after it. A program cannot see the
+blocks, so to it their ranges are free: the engine answers `munmap`,
+`mprotect` and `madvise` there as for unmapped memory, and a fixed
+mapping over a block returns its sites to their original code and takes
+the range. *Rejected:* a window mapped at run time - the vDSO race;
+refusing fixed mappings over stub blocks (the previous text) - a refusal
+where Linux succeeds; trapping only the fixed window by filter arguments
+- stub blocks are at dynamic addresses.
+
+**B23. `RLIMIT_NOFILE` is virtual, enforced by checking the number a new
+descriptor got [4.5].** The kernel refuses to create descriptors at or
+above the real soft limit, and the runtime creates its own at the top of
+the range at any time, so the real limits must stay at their maximum. A
+program that lowers its hard limit (found in an outside review) would
+otherwise lock the runtime out. Linux gives the lowest free number, so
+"the new descriptor is at or above the program's soft limit" is exactly
+"Linux would have said EMFILE": one comparison in the dispatch entry of
+each descriptor-producing syscall. *Rejected:* lowering the real limit
+temporarily around the runtime's own descriptor creation - another
+thread could get a descriptor Linux would refuse in that moment; the
+previous text, which only "told" the program a smaller hard limit -
+setrlimit would still have reached the kernel.
+
+**B24. The program's signal handler gets the frame Linux would build, in
+the place Linux would put it, and its changes to the frame take effect
+[4.4].** The kernel now always delivers on the runtime's alternate stack
+(B6), so the trampoline builds the program's frame on the program's
+virtual alternate stack or below its stack pointer, and resumes from that
+frame as the handler left it: JVMs, V8, Go, Wine rewrite the resume
+address and registers in their SIGSEGV and SIGSYS handlers (found in an
+outside review). A frame that cannot be written kills the process with
+SIGSEGV, as the kernel does on stack overflow. *Rejected:* handing the
+program the kernel's own frame on the runtime's stack - the handler would
+run on the wrong stack and see the runtime's alternate stack.
 
 **B17. 32-bit ARM sites are patched where the instruction set allows it
 [4.8].** The trap reports whether a `svc` ran in A32 or Thumb state. A32
-sites are 4 bytes and are patched like arm64. Thumb sites of engine
-syscalls keep trapping; their other syscalls are untrapped (B12). *Rejected:* patching Thumb
+sites are 4 bytes and are patched like arm64. Thumb sites keep trapping
+for every trapped syscall, descriptor syscalls included (~1 us each; the
+previous wording said Thumb reads and writes ran untrapped, which stopped
+being true when descriptor syscalls became trapped, B12; found in an
+outside review). *Rejected:* patching Thumb
 sites by widening the 2-byte `svc` into a 4-byte branch - it overwrites the
 neighbouring instruction, and a branch elsewhere may target it, which a
 trap cannot rule out.
 
-**B13. Reserved descriptors and a reserved address range [4.5].** Daemons
+**B13. Reserved descriptors and a reserved address window [4.5].** Daemons
 close every descriptor at start (`closefrom`), and programs can map at
-fixed addresses; either would destroy the runtime.
+fixed addresses; either would destroy the runtime. The window is B22;
+the descriptor limit is B23.
 
 **B15. The runtime is linked at a fixed address (64-bit 0x7f00000000)
 [4.5].** After exec the inherited filter allows syscalls only from the
@@ -247,7 +390,8 @@ filter expects it, before any runtime code runs. An earlier version of the
 design said the range was "chosen at container start", which would have
 had exactly that failure (found in an outside review). The address is
 below every stack position of a 39-bit address space and is checked by the
-census. *Rejected:* a dynamic address with a filter exception for the
+census. The runtime's whole window (B22) starts at this address.
+*Rejected:* a dynamic address with a filter exception for the
 first mapping - more rules in the filter for no gain; running new programs
 without the kernel's execve (loading them inside the same process) - see
 B16.
@@ -320,7 +464,9 @@ in between.
 [3.2].** These objects cannot carry `user.*` xattrs; they must stay real
 objects for path resolution. Almost all are owned by root, which needs no
 record. Inode numbers survive renames; the recorded ctime rules out a
-reused number. *Rejected:* storing them as regular files - breaks in-root
+reused number. The table is written only by the keeper (D5), like the
+shared state, so two processes changing owners at once cannot tear it
+(suggested in an outside review). *Rejected:* storing them as regular files - breaks in-root
 resolution; a table keyed by path - goes stale on every rename.
 
 **C18. Shared storage behaves like a Linux FAT mount with `quiet` [3.1].**
@@ -348,6 +494,10 @@ Restore needs old numbers kept, and a container needs its own pid 1.
 *Rejected:* always-virtual numbers - breaks kernel futex semantics, costs
 everywhere; no virtualization - restored programs get new numbers and
 pidfiles, waiting parents and saved numbers break.
+After a restore the kernel can give a new process a real number that a
+restored process uses as its virtual one; every new process is
+registered with the keeper anyway, which gives such a process a free
+virtual number (found in an outside review).
 
 **C10. Every namespace kind, including cgroup v2 with enforced limits
 [3.4].** Container engines and systemd need cgroups; accepting limits
@@ -367,8 +517,8 @@ component of absolute paths (the earlier rule) would let the kernel
 resolve into the empty directory under the mount. For the fixed mount
 points (empty, never unmounted) a mode-0000 directory stops every route
 with EACCES (verified on the device); real modes elsewhere always give the
-app full access, so EACCES means a tripwire. Mounts made at run time lie
-over live directories that other namespaces and open descriptors still
+app full access (C27), so EACCES means a tripwire. Mounts made at run
+time lie over live directories that other namespaces and open descriptors still
 use, so the disk is left alone: only processes of a namespace holding such
 a mount resolve with `RESOLVE_NO_SYMLINKS` (a symlink anywhere fails with
 ELOOP), falling back to a component walk that hands any subtree without
@@ -408,14 +558,19 @@ Where the owner's files are real files (overlay layers, storage-framework
 folders), it decides only names and hands the program a real descriptor,
 so reading and mapping run natively (suggested in an outside review).
 
-**C23. A file of an external owner is mapped through one memfd per open
-file, shared by every process that maps it [4.9].** Executing and mapping
+**C23. A file of an external owner is mapped through one memfd per file
+(per inode), shared by every process that maps it [4.9].** Executing and mapping
 need kernel memory behind the file. The review proposed a memfd per
 mapping process, written back at `msync`, unmap and exit, with a seam for
 two processes mapping one file. One shared memfd held by the owner removes
 the seam: mappings see each other's writes at once, as through Linux's page
 cache, and write-back timing is the same as FUSE's. The remaining cost is
-memory for very large mapped files (execution-model 10).
+memory for very large mapped files (execution-model 10). The first text
+said "per open file"; two separate opens of one file would then get two
+memfds that do not see each other's writes, unlike Linux's page cache,
+which belongs to the inode (found in an outside review). While the memfd
+exists, the owner serves `read` and `write` of the file through it, so
+descriptor I/O and mappings never disagree.
 
 **C25. Generated files whose content changes are virtual descriptors,
 produced anew on every read from the start [4.9].** `top`, `ps` and `free`
@@ -429,16 +584,27 @@ syscalls anyway, so the virtual descriptor is the simpler, exact form.
 
 **C26. Files that containers usually mount one by one (`/etc/resolv.conf`,
 `/etc/hosts`, `/etc/hostname`, `/etc/localtime`) are real files written by
-the bridge [4.6].** Their content changes only on events (network, time
+the keeper [4.6].** Their content changes only on events (network, time
 zone), so they need no mount; that removed the only reason for a second
 kind of tripwire (a symlink to a mode-0000 directory for single files).
-Like Docker, a program's own edits last until the next such event.
-*Rejected:* generated mounts for them - an extra mechanism for files that
-change a few times a day.
+The first text had the bridge write them, against the rule that the app
+never knows the container's layout; the keeper writes them, on events the
+bridge reports (found in an outside review). `/etc/localtime` stays a
+symlink into the zone database, as Debian keeps it. A file the container
+replaced by its own (a symlink to systemd-resolved's file, a hand-written
+one) is left alone: the keeper rewrites only what it wrote, as a Linux
+network service does (found here; the first text would have overwritten
+the user's choice on every event). *Rejected:* generated mounts for them
+- an extra mechanism for files that change a few times a day; the
+bridge writing them - see above.
 
 **C24. inotify and fanotify on `generated` and `external` files are served
-by their owners [4.9].** The kernel sees no change there, so watches would
-never fire; systemd watches `cgroup.events` this way. Not covered by the
+by their owners: the external owner, and for generated files the keeper,
+which writes the state they show [4.9].** The kernel sees no change there,
+so watches would never fire; systemd watches `cgroup.events` this way.
+The first text said generated files have no owner (3.1) and also that
+their owner serves watches (4.9), a contradiction found in an outside
+review: the content needs no owner, the changes have one source. Not covered by the
 outside review; found while checking which kernel services a virtual file
 bypasses (also: copy calls between a virtual and a real descriptor, and
 `ioctl` on a virtual descriptor, both answered by the engine).
@@ -467,6 +633,37 @@ inside each process - no single owner.
 **C13. Open ports are reachable from other apps through localhost; Ayana
 shows them [3.5].** Same as any Android app. *Rejected:* hiding them -
 would require emulating the default namespace's sockets, slowing everything.
+Ports below 1024: an outside review stated that Android refuses them to
+apps; on the reference device `bind` to port 80 succeeds (device probe),
+so they work natively there, and device probe M reads the kernel's
+threshold. For a device that refuses them the engine binds a high port and
+keeps a virtual-to-real table, so the container still sees its own port.
+
+**C28. DNS through a proxy that passes queries to Android's resolver
+[3.5].** `resolv.conf` names a loopback address the keeper answers; each
+query goes unchanged to `DnsResolver.rawQuery` of the active network.
+The container then follows Private DNS (encrypted DNS, the user's
+blocking provider), VPNs and network changes like every app on the phone,
+without rewriting the file. The address is 127.0.0.35, not 127.0.0.53,
+which systemd-resolved binds when the user installs it. Proposed in an
+outside review; the address choice and the nested namespaces (the
+network helper answers at the same address inside them) are additions
+here. *Rejected:* copying the network's server addresses into
+`resolv.conf` (G6, the earlier design) - bypasses Private DNS and is
+stale between a network change and the rewrite; 127.0.0.53 - collides
+with systemd-resolved.
+
+**C27. The real mode on disk always gives the app full access (files at
+least 0600, directories 0700); a program's mode without those bits goes
+to the xattr [3.2].** 4.6 relied on "real modes always give the app full
+access" while 3.2 kept real modes as shipped when no xattr was written
+(found in an outside review): a 0440 `/etc/sudoers` would refuse root's
+append, a 0555 directory root's create, and a 0000 directory in an image
+would look like a mount tripwire. Modes that already have the bits stay
+as they are without an xattr, so the common case keeps its fast path.
+*Rejected:* writing every mode to an xattr - a getxattr on every stat of
+every file; keeping restrictive real modes and special-casing EACCES - the
+kernel's refusal cannot be told apart from a tripwire.
 
 **C14. Raw ICMP through ICMP datagram sockets [3.5].** Raw sockets are
 denied, datagram ICMP is allowed, and ping needs nothing more.
@@ -511,9 +708,10 @@ architectures.
 --------------------------------------------------------------------------
 ## D. Death and robustness
 
-**D1. Death cleanup through selective tracing: a process is traced by its
-engine from the moment it acquires state shared with other processes, and
-the engine cleans up at its exit stop [3.6].** Only cross-process state
+**D1. Death cleanup through selective tracing: a process is traced by the
+keeper from the moment it acquires state shared with other processes
+whose cleanup needs its memory, and the keeper cleans up at its exit stop;
+cleanup that needs only the fact of death goes by pidfd [3.6].** Only cross-process state
 survives a death: robust mutexes (meaningful only in shared memory), SysV
 semaphores with undo, SysV shm attachments, message queue notifications.
 A process acquires them only through calls the engine sees (shared
@@ -521,7 +719,21 @@ writable mappings, `semop` with undo, `shmat`, `mq_notify`); the engine
 attaches then, and children of a traced process are traced from birth. Any
 death of a traced process, SIGKILL from outside included, stops at exit
 with memory readable (verified on the device), so the cleanup is exactly
-the kernel's. Processes without such state are never traced, need no
+the kernel's. Fifth review: only robust mutex lists need the dead
+process's memory (the platform forbids `set_robust_list`, so they live in
+the program). Undo values, attach counts and queue registrations now live
+in the objects themselves, per process, as Linux keeps them in the
+kernel; for them the keeper needs only to learn of the death, by pidfd,
+so `semop` with undo, `shmat` and `mq_notify` no longer cause tracing,
+and tracing simply ends at exec (suggested in an outside review; keeping
+the values in the objects and the next point are additions here). A
+parent's wait for a dead child that needs cleanup completes only after
+the keeper marked it cleaned, because Linux finishes this cleanup before
+it notifies the parent. The keeper keeps per thread the reasons it traces
+it and the reasons it holds it stopped (cleanup, debugger, snapshot,
+cgroup freeze, the program's own job-control stop), detaching or resuming
+only when none is left, so one role can never undo another's stop
+(suggested in an outside review). Processes without such state are never traced, need no
 cleanup, and pay nothing; for traced ones the cost is per signal (~40 us)
 and per process start (~0.17 ms), never per syscall (device). The tracer
 is a separate keeper process, the only real tracer (debuggers and
@@ -564,22 +776,51 @@ libc, so the kernel hands locks over when the owner is killed (verified on
 the device). No longer possible once the libc is not rebuilt (B3), and no
 longer needed: D1 covers every program.
 
-**D3. The shared state of a container is a file, mapped by every process,
-with crash-safe updates [4.5].** It must survive the death of any process
-and any engine, and be reachable from several Android processes.
+**D3. The shared state of a container is a file, mapped read-only by every
+process, written by the keeper with crash-safe updates [4.5].** It must
+survive the death of any process and any engine, and be reachable from
+several Android processes.
 *Rejected:* a memfd - dies with its holders and must be passed between
 processes.
 
-**D5. Shared state protocol: fixed cells, single-writer rows, active and
-draft copies with a PI lock [4.5].** A writer can be killed at any
-instruction. With one copy, a half-written table would need an undo log,
-which is more complex and error-prone than two copies; without a lock,
-only single words can be updated. The PI lock is handed over by the kernel
-with owner-died when its holder is killed (verified), and the next writer
-discards the draft. Internal locks use real thread ids so the kernel can
-always interpret them. *Rejected:* an ordinary lock - a killed holder
-blocks the container forever; pointers between structures - a torn pointer
-corrupts everything reachable from it.
+**D5. Shared state protocol: one writer (the keeper), fixed cells, active
+and draft copies [4.5].** Every change is a request to the keeper, which
+is how the kernel itself keeps such state; processes read the active copy
+without a lock and retry if it was switched meanwhile. A keeper killed in
+the middle of a change leaves the active copy intact, and the next holder
+of the keeper role (D7) discards the draft. The cost is one round trip
+between processes per change (device probe M; ~20 us on a host), for
+changes that are rare next to the work they describe (fork, setsid,
+mount, a SysV `*get`). The content of shared objects that is changed
+often (semaphore values, message queues) is not state but data, like a
+futex word: processes change it directly under the object's PI lock,
+which the kernel hands over with owner-died (verified), with each change
+written as a record first so the next holder can complete it; so `semop`
+on several semaphores stays atomic and costs no request. Internal locks
+use real thread ids so the kernel can always interpret them.
+History: the previous protocol let every process write (its own row by
+itself, shared tables under a PI lock with owner-died recovery); one
+writer removes that recovery path for the state entirely (proposed in an
+outside review, which also put SysV objects wholly in the keeper; keeping
+their content with the processes is a change here, to avoid a round trip
+per `semop`). *Rejected:* many writers under PI locks - the previous
+version, more failure cases; an ordinary lock - a killed holder blocks the
+container forever; pointers between structures - a torn pointer corrupts
+everything reachable from it; SysV operations as keeper requests - a
+round trip on every semaphore operation.
+
+**D7. The keeper role belongs to whoever holds an exclusive `flock` on a
+lock file [2.2].** The kernel releases the lock the moment its holder
+dies, SIGKILL included (device probe M; ~0.2 ms on a host). Every engine
+waits for it; exactly one gets it when the keeper dies and takes over
+tracing and state writes; a new keeper process waits for it in turn.
+With two roles that must each have one holder (the only tracer, the only
+writer), election by watching pidfds (the previous text: "one of the
+engines takes over") could let two engines act at once. A taking-over
+keeper opens pidfds for all registered processes anew and checks their
+start times, so deaths during the takeover are still cleaned up.
+Suggested in an outside review. *Rejected:* watching the keeper's pidfd
+and racing - two winners possible; a keeper of the keeper - D1.
 
 **D6. fork in a multithreaded program: the child treats the vanished
 threads as dead [4.5].** The runtime lives inside the process, so another
@@ -636,7 +877,8 @@ them after its own stops, and after a restore. B1 does not apply: the
 tracer is attached only for the milliseconds of a snapshot (or is the
 keeper already, D1). Reads and writes without a timeout continue
 transparently after a stop (verified on a host); sockets with timeouts are
-handled by the engine through a per-process extra filter (B12).
+virtual descriptors handled by the engine (B18; the text once named a
+per-process extra filter, removed by B12).
 *Rejected:* a catchable signal; a ptrace stop alone, claimed to be
 invisible (the measurement shows otherwise); repeating an interrupted
 timed socket call - restarts the kernel's timeout from zero.
@@ -664,9 +906,20 @@ writing changed, with one exact exception for append-only files [9].** On
 Linux a process never forgets what it did; a restored process whose own
 changes are on disk would (a database is the dangerous case). Two records:
 ctime and size of files open for writing or mapped shared and writable at
-the snapshot, and one bit per process set by the first disk-changing path
+the snapshot, and per process a record of the first disk-changing path
 operation after it (opens for writing, create, remove, rename, link,
-modes, owners, times), all of which are engine syscalls. Changes made by
+modes, owners, times), all of which are engine syscalls. That record is
+now a generation number in the process's own runtime memory, which the
+keeper reads during the freeze (suggested in an outside review), instead
+of a bit in the shared state that someone must clear. Two kernel details
+made the first record inexact, both now covered: a write through an
+already dirty shared page does not change ctime (found in an outside
+review; verified on a host), so the resident pages of shared writable
+mappings are hashed at the snapshot and compared with the file at
+restore; and file times have the coarse clock's resolution, so a write
+in the same tick as a recorded ctime would not change it (found here),
+so the container resumes no earlier than the coarse clock's next tick
+after the freeze began. Changes made by
 other processes are allowed (on Linux the world can change at any time).
 Append-mode files open at the snapshot and written only by processes that
 all resume are truncated back to their snapshot size. Everything else
@@ -678,6 +931,11 @@ for writing after the snapshot, which an outside review showed missed
 removals, renames and directories, and writes through shared mappings
 whose descriptor was already closed (LMDB, SQLite), and needed growing
 lists; the review proposed the single bit.
+Rejected for the dirty-page case: writing back every shared writable
+mapping during the freeze (`fdatasync`), which makes the next write fault
+and update ctime - exact, but the pause would include flash writes of
+all dirty data; starting the writeback without waiting - the kernel
+skips pages already under writeback, which may be dirty again.
 *Rejected:* a "time machine" rolling the container's disk back with the
 memory - files already open keep writing past any redirection, so the
 snapshot would have to copy them whole (no copy-on-write files for apps on
@@ -688,6 +946,10 @@ they still missed non-open changes.
 **E12. Restore order, and what is restarted instead of resumed [9].**
 Helpers first (network helper, owners of external mounts), then container
 processes with their virtual descriptors re-opened through the owners.
+A process group or session whose leader is gone is recreated around a
+short-lived stand-in process, because the kernel creates groups and
+sessions only around a leader (suggested in an outside review; CRIU does
+the same).
 Processes holding a connection to the display, audio or the GPU device are
 restarted: GPU state lives in the phone's kernel, and the display and
 audio servers restart with the app. Found in an outside review.
@@ -793,8 +1055,9 @@ core; Android 17 only - no architectural gain.
 changes [7].** The blocked-syscall list, address layout and GPU path differ
 per device.
 
-**G6. DNS from the active network via the bridge [6].** A hardcoded
-8.8.8.8 failed on the test network.
+**G6. (Superseded by C28.)** DNS from the active network via the bridge:
+server addresses copied into `resolv.conf` (a hardcoded 8.8.8.8 had
+failed on the test network).
 
 **G7. Storage: one number for the user; an apt hook checks space before
 installs [6].** The author asked how to detect lack of space; apt already
@@ -811,7 +1074,26 @@ bridge).
 forwarding to Android's driver everywhere and native Mesa where the kernel
 node is reachable (Adreno `/dev/kgsl-3d0` opens); audio through a helper
 to AAudio [6].** Forwarding works on every device; native is faster where
-possible; DRI nodes are denied.
+possible; DRI nodes are denied. An outside review proposed dropping the
+native path: it called it a violation of A1, not universal, and without
+zero-copy presentation. Kept: both drivers are supplied by Ayana and the
+distribution's Mesa stays untouched, so A1 holds; per-device paths are
+what profile rows are for (principle 7); on Adreno, the most common phone
+GPU, Mesa's own driver offers Vulkan features that emulation layers such
+as DXVK need and Android's driver often lacks. Whether its frames can
+reach the screen without a copy is not known yet and is measured first
+(H). The drivers are found through `/etc/vulkan/icd.d`, not
+`VK_DRIVER_FILES` (the review's suggestion), which would hide drivers the
+user installs.
+
+**G16. Helpers are separate processes, one per job [2.2].** The network
+helper, each image or overlay owner, the display, audio and GPU servers.
+The author's rule is to separate where it is cheap; a crashed owner of
+one image must not take the network or other images with it. Ready-made
+FUSE servers (`fuse2fs`, `squashfuse`) are separate processes anyway.
+*Rejected:* one "services" process for all of Ayana's own helpers (asked
+here and suggested in an outside review) - one failure would take every
+service with it, for a saving of about a megabyte each.
 
 **G10. App updates: the periodic snapshot survives the update; restore
 afterwards [7, 9].** Android stops all app processes on update and gives
@@ -873,6 +1155,10 @@ for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
 
 - Store-policy acceptance of `specialUse` for distribution through Google
   Play is unknown until submission; other stores have no such review.
+- How frames of the native Mesa driver on Adreno reach the screen:
+  imported into an Android buffer without a copy (an `AHardwareBuffer`'s
+  memory given to the GPU driver), or copied once per frame. A device
+  probe decides before the native GPU row is built (G9).
 - Whether snapshots (9) ship in the first release. The author is unsure:
   the feature is unique and very useful, and it is the most complex part.
   The design keeps it (its foundation costs on steps 1-9 are only engine-
