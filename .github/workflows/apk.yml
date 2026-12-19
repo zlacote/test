@@ -62,6 +62,12 @@ jobs:
           mkdir -p /tmp/rootfs && tar -xf android/app/src/main/assets/rootfs.tar -C /tmp/rootfs 2>/dev/null || true
           echo "=== svc survey ===" | tee -a build_out/build.log
           python3 tools/svc-scan.py aarch64-linux-gnu-objdump /tmp/rootfs/usr 2>&1 | tail -n 40 | tee -a build_out/build.log
+          echo "=== how libc reaches the kernel for read, openat, close, ppoll ===" | tee -a build_out/build.log
+          libc=/tmp/rootfs/usr/lib/aarch64-linux-gnu/libc.so.6
+          for f in read openat close ppoll; do
+            aarch64-linux-gnu-objdump -d --no-show-raw-insn --disassemble="$f@@GLIBC_2.17" "$libc" 2>/dev/null \
+              | grep -E "^\s+[0-9a-f]+:" | head -n 40 | grep -E "svc|bl\s|\bb\s|x8|w8" | sed "s/^/$f: /" | tee -a build_out/build.log
+          done
 
       - name: Native executables
         run: bash android/native.sh 2>&1 | tee -a build_out/build.log
