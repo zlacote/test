@@ -47,6 +47,11 @@
  *      keys (return addresses on a saved stack are signed with them), its
  *      vDSO at the old address, and paging another process's memory in
  *      and out (process_madvise) around a snapshot.
+ *   Q. answers to P: pointer authentication switched off at exec (signed
+ *      values then survive a new exec), bringing another process's swapped
+ *      memory back by reading it, and running one syscall inside a stopped
+ *      process with ptrace (how the keeper can ask a process to page its
+ *      memory out).
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -1812,6 +1817,20 @@ static int pac_mode(int argc, char **argv) {
     raise(SIGSTOP);
     return 0;
   }
+  if (!strcmp(argv[1], "--pac-off-sign") || !strcmp(argv[1], "--pac-off-auth")) {
+    long r = prctl(60 /* PR_PAC_SET_ENABLED_KEYS */, 15UL, 0UL, 0, 0);
+    if (argv[1][9] == 's') {
+      uint64_t v = pac_sign(PAC_PTR, PAC_MOD);
+      FILE *f = fopen(argv[2], "w");
+      if (f) { fprintf(f, "%llx %ld\n", (unsigned long long)v, r); fclose(f); }
+      return 0;
+    }
+    uint64_t v = strtoull(argv[2], 0, 16);
+    return pac_auth(v, PAC_MOD) == PAC_PTR ? 0 : 1;
+  }
+  if (!strcmp(argv[1], "--pac-enabled")) {
+    return (int)prctl(61 /* PR_PAC_GET_ENABLED_KEYS */, 0, 0, 0, 0);
+  }
   if (!strcmp(argv[1], "--pac-auth")) {
     uint64_t v = strtoull(argv[2], 0, 16);
     uint64_t r = pac_auth(v, PAC_MOD);
@@ -1985,6 +2004,111 @@ static int p_madvise_other(void) {
   return 0;
 }
 
+/* ---------------- Q. answers to P ---------------- */
+#if defined(__aarch64__)
+static int run_self(const char *self, const char *a1, const char *a2) {
+  pid_t c = fork();
+  if (c == 0) { execl(self, self, a1, a2, (char *)0); _exit(127); }
+  int st;
+  waitpid(c, &st, 0);
+  return WIFEXITED(st) ? WEXITSTATUS(st) : -WTERMSIG(st);
+}
+static int q_pac_off(void) {
+  if (!(getauxval(AT_HWCAP) & (1UL << 30))) { printf("    pointer authentication: not on this CPU\n"); return 0; }
+  char self[1024], file[1300], line[128] = "";
+  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+  if (n <= 0) return errno;
+  self[n] = 0;
+  snprintf(file, sizeof file, "%s/q-signed", dir);
+  int keys_after_exec = run_self(self, "--pac-enabled", "x");
+  run_self(self, "--pac-off-sign", file);
+  FILE *f = fopen(file, "r");
+  if (f) { if (!fgets(line, sizeof line, f)) line[0] = 0; fclose(f); }
+  unsigned long long v = 0;
+  long r = -2;
+  sscanf(line, "%llx %ld", &v, &r);
+  char hex[32];
+  snprintf(hex, sizeof hex, "%llx", v);
+  int auth = run_self(self, "--pac-off-auth", hex);
+  printf("    keys enabled after a plain exec: 0x%x; switching them off: %s; pointer signed with keys off: %s; checked in a new exec with keys off: %s\n",
+         keys_after_exec, r == 0 ? "ok" : "refused", v == PAC_PTR ? "unchanged" : "changed",
+         auth == 0 ? "valid" : auth < 0 ? "killed by a signal" : "invalid");
+  return 0;
+}
+__asm__(".text\n.global q_gadget\nq_gadget:\n svc #0\n brk #0\n");
+extern char q_gadget[];
+static int q_inject(void) {
+  size_t len = 16UL << 20;
+  int p[2];
+  if (pipe(p)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    char *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    for (size_t i = 0; i < len; i += 4096) m[i] = 1;
+    if (write(p[1], &m, sizeof m) != sizeof m) _exit(1);
+    for (volatile unsigned long k = 0;; k++) if (k % 100000000 == 0) usleep(1000);
+  }
+  char *m;
+  if (read(p[0], &m, sizeof m) != sizeof m) return WRONG;
+  int st;
+  if (ptrace(PTRACE_SEIZE, c, 0, 0) || ptrace(PTRACE_INTERRUPT, c, 0, 0)) { kill(c, SIGKILL); waitpid(c, 0, 0); return errno; }
+  waitpid(c, &st, 0);
+  struct user_regs_struct { uint64_t regs[31]; uint64_t sp, pc, pstate; } saved, r;
+  struct iovec io = {&saved, sizeof saved};
+  ptrace(PTRACE_GETREGSET, c, 1 /* NT_PRSTATUS */, &io);
+  r = saved;
+  r.pc = (uint64_t)(uintptr_t)q_gadget;
+  r.regs[8] = __NR_madvise;
+  r.regs[0] = (uint64_t)(uintptr_t)m;
+  r.regs[1] = len;
+  r.regs[2] = 21; /* MADV_PAGEOUT */
+  io.iov_base = &r;
+  ptrace(PTRACE_SETREGSET, c, 1, &io);
+  ptrace(PTRACE_SYSCALL, c, 0, 0);
+  waitpid(c, &st, 0); /* entry */
+  ptrace(PTRACE_SYSCALL, c, 0, 0);
+  waitpid(c, &st, 0); /* exit */
+  struct user_regs_struct after;
+  io.iov_base = &after;
+  ptrace(PTRACE_GETREGSET, c, 1, &io);
+  long ret = (long)after.regs[0];
+  io.iov_base = &saved;
+  ptrace(PTRACE_SETREGSET, c, 1, &io);
+  ptrace(PTRACE_DETACH, c, 0, 0);
+  usleep(200000);
+  char path[64];
+  snprintf(path, sizeof path, "/proc/%d/pagemap", c);
+  int pm = open(path, O_RDONLY);
+  size_t sw = 0, tot = 0;
+  for (size_t i = 0; pm >= 0 && i < len / 4096; i += 16, tot++) {
+    uint64_t ent;
+    if (pread(pm, &ent, 8, (off_t)(((uintptr_t)m / 4096 + i) * 8)) != 8) break;
+    sw += ent >> 62 & 1;
+  }
+  /* bring it back by reading it from here */
+  char *buf = malloc(len);
+  struct iovec lv = {buf, len}, rv = {m, len};
+  long t = now_ns();
+  ssize_t got = process_vm_readv(c, &lv, 1, &rv, 1, 0);
+  long us = (now_ns() - t) / 1000;
+  size_t pr = 0;
+  for (size_t i = 0; pm >= 0 && i < len / 4096; i += 16) {
+    uint64_t ent;
+    if (pread(pm, &ent, 8, (off_t)(((uintptr_t)m / 4096 + i) * 8)) != 8) break;
+    pr += ent >> 63 & 1;
+  }
+  if (pm >= 0) close(pm);
+  free(buf);
+  int alive = kill(c, 0) == 0 && waitpid(c, &st, WNOHANG) == 0;
+  kill(c, SIGKILL);
+  waitpid(c, &st, 0);
+  printf("    madvise run inside a stopped process with ptrace: returned %ld; then swapped %zu of %zu sampled pages; the process ran on: %s\n",
+         ret, sw, tot, alive ? "yes" : "no");
+  printf("    reading its swapped memory from outside: %zd bytes in %ld us; present afterwards %zu of %zu sampled\n", got, us, pr, tot);
+  return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
 #if defined(__aarch64__)
@@ -2103,5 +2227,11 @@ int main(int argc, char **argv) {
   guarded("vDSO moved to an old address", p_vdso_move);
 #endif
   guarded("page another process out and in", p_madvise_other);
+
+#if defined(__aarch64__)
+  printf("\n-- Q. answers to P --\n");
+  guarded("pointer authentication switched off", q_pac_off);
+  guarded("syscall injected; swap-in from outside", q_inject);
+#endif
   return 0;
 }
