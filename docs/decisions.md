@@ -355,14 +355,12 @@ advance by one tick, could still be fooled by a tick that lands inside
 the block. Threads asleep through the gate return through `rt_sigreturn`
 after a one-load check of a "retired blocks exist" word (also the
 review's point). Window size: 1 GB, not 2, to leave Linux's room for a
-large stack limit (the review proposed 512 MB). The review proposed stopping the process's threads; that would
-disturb any thread sleeping in a syscall (EINTR, longer timeouts,
-measured), so instead: the sites are returned to their original code
-first, so no thread can enter; a thread coming back from the runtime to
-a retired block resumes through `rt_sigreturn` with a frame the runtime
-builds; and the engine waits until every thread has been seen outside
-the block once, reading each thread's state without stopping it
-(`/proc/self/task/<tid>/syscall`, device probe R).
+large stack limit (the review proposed 512 MB). History: the sixth
+review first proposed stopping all of the process's threads, which
+would disturb threads sleeping in syscalls; v6 then waited for each
+thread to be "seen outside" without stopping anything, which probe S
+showed impossible for running threads; the current rule stops only
+threads that are not asleep.
 Found here too: a patched copy of a page must keep `PROT_BTI` (Debian
 code is built with branch protection and the reference CPU enforces it),
 and addresses are compared after stripping a top-byte tag, as the kernel
@@ -629,6 +627,13 @@ switching signing keys off in the middle of a signed function breaks its
 return. It proposed identifying threads by the program's thread
 register; rejected, because a program may set that register itself and
 two threads would then share runtime state.
+
+**B27. Leaving the runtime reads one per-process counter of pending exit
+work [4.4].** Deferred signals, a freeze's "stop at the boundary" and the
+doorbell all need the exiting thread to look, and a thread that came in
+through a patched site does not know its slot without `gettid` (B26). A
+counter raised by whoever leaves work keeps the common exit at one load.
+Proposed in the seventh outside review.
 
 **C30. Opening `/proc/<pid>/fd/N` reopens the object, never a name
 [4.9].** bash's `<(command)` passes `/dev/fd/63`, a pipe; a deleted file
@@ -930,25 +935,19 @@ is how the kernel itself keeps such state; processes read the active copy
 without a lock and retry if it was switched meanwhile. A keeper killed in
 the middle of a change leaves the active copy intact, and the next holder
 of the keeper role (D7) discards the draft. The cost is one round trip
-between processes per change (device probe M; ~20 us on a host), for
+between processes per change (device probes M and S: ~13-25 us), for
 changes that are rare next to the work they describe (fork, setsid,
-mount, a SysV `*get`). The content of shared objects that is changed
-often (semaphore values, message queues) is not state but data, like a
-futex word: processes change it directly under the object's PI lock,
-which the kernel hands over with owner-died (verified), with each change
-written as a record first so the next holder can complete it; so `semop`
-on several semaphores stays atomic and costs no request. Internal locks
-use real thread ids so the kernel can always interpret them.
-History: the previous protocol let every process write (its own row by
+mount, a SysV call). Internal locks use real thread ids so the kernel can
+always interpret them. Tables grow and fields have fixed widths (D11);
+shared objects such as SysV semaphores are the keeper's (D10).
+History: the first protocol let every process write (its own row by
 itself, shared tables under a PI lock with owner-died recovery); one
-writer removes that recovery path for the state entirely (proposed in an
-outside review, which also put SysV objects wholly in the keeper; keeping
-their content with the processes is a change here, to avoid a round trip
-per `semop`). *Rejected:* many writers under PI locks - the previous
-version, more failure cases; an ordinary lock - a killed holder blocks the
-container forever; pointers between structures - a torn pointer corrupts
-everything reachable from it; SysV operations as keeper requests - a
-round trip on every semaphore operation.
+writer removed that recovery path for the state (fifth outside review).
+v5 still let processes change SysV objects directly under a PI lock with
+a write-ahead record; D10 removed that too. *Rejected:* many writers
+under PI locks - more failure cases; an ordinary lock - a killed holder
+blocks the container forever; pointers between structures - a torn
+pointer corrupts everything reachable from it.
 
 **D10. SysV semaphores, message queues and POSIX message queues are
 keeper objects [3.4].** v5 let processes change them directly under a
@@ -1350,6 +1349,13 @@ Adreno driver is large and useful only on Adreno, so it is downloaded on
 first use for the image's C library into the app's files and mapped from
 there (allowed for a file left unmodified after writing; the code cache
 relies on the same).
+
+**G17. Build order in milestones; no layer is needed by the core
+[13].** The design is complete, but its volume is that of several
+projects; a usable product (Debian in a terminal, then the app) comes
+first, at trap cost, and the accelerator is built after real work has
+been measured on it. Every later layer adds itself through mechanisms the
+core already has. Seventh outside review and the author's agreement.
 
 **G16. Helpers are separate processes, one per job [2.2].** The network
 helper, each image or overlay owner, the display, audio and GPU servers.

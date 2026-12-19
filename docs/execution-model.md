@@ -1,4 +1,4 @@
-# Ayana - Execution Model (v6)
+# Ayana - Execution Model (v7)
 
 Status: design complete, foundation verified on device, implementation not
 started (the code in `launcher/` and `probe/` is a prototype and a test
@@ -804,6 +804,14 @@ token never appears in them (4.5).
   outside blocking syscalls is short, so delivery is delayed by
   microseconds, as with any kernel work. Blocking syscalls performed for
   the program are interrupted at once, as the kernel would interrupt them.
+- **Leaving the runtime costs one load.** Every exit from the runtime
+  must see deferred signals (above), a "stop at the boundary" request
+  (9) and the doorbell's work (4.8). A thread that came in through a
+  patched site does not know its own slot without a `gettid` (4.3), so
+  each process has one counter of pending exit work, raised by whoever
+  leaves work for any of its threads; at zero (nearly always) the exit
+  reads that one word and returns; above zero the thread identifies
+  itself and checks its own slot.
 - **The runtime is left completely before a program handler runs.** A
   handler may never return: bash, python, perl and glibc's thread
   cancellation jump out of handlers (`siglongjmp`, unwinding). So the
@@ -1773,23 +1781,18 @@ debugger.
   processes back by reading them from outside (`process_vm_readv`) while
   the processes still run; during the freeze it hashes them at memory
   speed (pages swapped out again in between are still read, only slower,
-  so nothing is ever skipped); at the end of the freeze it has each
-  process give back what was brought in, by running one `madvise`
-  (`MADV_PAGEOUT`) inside a stopped thread of it through ptrace and the
-  runtime's gate, so memory use returns to where Android had put it.
-  Asking the kernel directly (`process_madvise` from the keeper) is
-  refused to apps (device probe P: EPERM). Reading from outside brings
-  pages back (device probe Q: 16 MB in 24 ms). The page-out is asked of
-  the process itself without stopping it: the keeper writes one word, the
-  address of the process's dispatch table in its header page (4.8), so
-  that its next syscall first runs the page-out and then sets the word
-  back (writing a word into another process: device probe R). Running
-  the call inside a stopped thread through ptrace (device probe Q showed
-  it possible) is not used: a thread stopped inside a sleeping syscall
-  has a restart pending, which replaced registers would disturb. When
-  memory is short the keeper does not bring pages back before the freeze
-  at all; it reads them during the freeze and has them paged out right
-  after.
+  so nothing is ever skipped); and at the end of the freeze it rings
+  each process's doorbell (4.8) with the ranges to give back, so that
+  after the resume the process itself pages them out (`MADV_PAGEOUT`) and
+  memory use returns to where Android had put it. Asking the kernel
+  directly (`process_madvise` from the keeper) is refused to apps (device
+  probe P: EPERM). Reading from outside brings pages back (device probe Q:
+  16 MB in 21-28 ms). Running `madvise` inside a stopped thread through
+  ptrace worked in probe Q and is not used: a thread stopped inside a
+  sleeping syscall has a restart pending, which replaced registers would
+  disturb. When memory is short the keeper does not bring pages back
+  before the freeze at all; it reads them during the freeze, and the
+  doorbell gives them back right after.
 - **Storage**: zero pages are not written; other pages are compressed with
   a fast compressor. The last complete snapshot plus one in progress; the
   switch is atomic, so a kill during writing leaves the previous one
@@ -1992,7 +1995,7 @@ the container's control or has no emulation that would be correct.
 | robust futex list (`set_robust_list`, killed) | recorded per thread; walked at thread exit and, for processes with shared state, at every death (3.6) |
 | `rseq` (killed) | ENOSYS: pure optimisation, libcs run without it |
 | uid/gid/capability changes (setuid family, setgroups: killed or EPERM) | virtual credentials (3.2) |
-| SysV IPC, POSIX message queues (killed) | files + shared futexes (3.4) |
+| SysV IPC, POSIX message queues (killed) | keeper objects; SysV shared memory as files mapped directly (3.4) |
 | `accept` (killed) | `accept4` with flags 0 |
 | `sethostname`, `setdomainname` | UTS namespace |
 | `clock_settime`, `settimeofday`, `adjtimex` (killed) | virtual clock offset and vDSO (3.4) |
@@ -2066,6 +2069,18 @@ cannot be seized, read or have a descriptor taken even by its parent, so
 the virtual flag (3.2) is required; syscall user dispatch is absent
 (EINVAL); a stub with an indirect call to the gate costs nothing
 measurable (199 ns direct, 180 ns through the stub: within noise).
+
+Seventh review, verified on the device (probe S): a socket keeps its
+cookie after its peer's owner is killed, and polling it shows a hang-up;
+a unix socket binds through `/proc/self/fd/<dir>/<name>` (the file is
+created in that directory, a client connects by the real path, and the
+socket reports the `/proc/self/fd` form as its name); an app cannot
+install its own seccomp filter without the no-new-privileges flag
+(EACCES), and with it the flag stays 1; a thread that runs or waits for a
+CPU is shown only as "running" in `/proc/<tid>/syscall`, even when it
+shares one CPU with the reader; for an executable at 0x7f00000000 with a
+1 GB window the kernel starts the program break at 0x7f75b94000, just
+above the window.
 
 Sixth review, verified on the device (probe R): pointer-authentication
 keys switched off at exec leave signed pointers unchanged and valid in a
@@ -2144,36 +2159,54 @@ Costs on device: plain syscall 0.21-0.27 us, trapped 0.92-0.96 us; getxattr
 ## 13. Build order
 
 Every step builds on the complete design above; nothing built early is
-replaced later.
+replaced later. Steps are grouped into milestones, so that a working
+product exists early and the expensive layers are built on measured
+facts. Rule for every step: no part depends on a later layer (the
+accelerator, snapshots, virtual ptrace, the network helper, graphics);
+each of those only adds itself through the mechanisms the core already
+has (dispatch entries, the keeper, the shared state).
 
+**Milestone 1: Debian in a terminal, traps only.**
 1. Engine boundary (5) and the syscall description tables (paths, process
-   numbers, descriptors, address ranges, per architecture), from which the
-   filter is generated.
-2. Runtime core: interception, gate, runtime stacks, signal virtualization
-   (deferred asynchronous signals; leaving the runtime before handlers,
-   tested with `siglongjmp` and thread cancellation), the engine's own
-   allocator, continuity (token descriptor, reserved descriptors and the
-   virtual descriptor limit, the runtime window with the header page and
-   the dispatch table, the shared state file's read side and the request
-   connection to the keeper), process and thread creation by the engine.
-3. Namespaces: mount (all backends' interfaces; dir, passthrough and
-   generated first; the fixed-mount tripwires and the resolution for
-   run-time mounts), user with xattr metadata and capabilities, pid
-   (identity mapping, process table, pid 1 as real subreaper), UTS, time,
-   IPC.
-4. Engine and keeper processes (their native parts also run as plain
-   programs on a Linux host, for tests): the keeper lock, the keeper as
-   the state's writer, subreaper, selective tracing, death cleanup (3.6).
-5. Conformance testing in CI against real Linux.
-6. Patched syscall sites (4.8) and virtual descriptors with dispatch
-   entries (4.9); program seccomp filters run by the runtime (4.2).
-7. Bridge and Android engine processes: foreground services, onboarding,
-   DNS, storage, memory pressure, wake lock, image download and image
-   manager.
-8. Hard link store, generated `/proc` and `/sys`, observation surfaces (8).
+   numbers, descriptors, address ranges, outward values, per
+   architecture), from which the filter and the dispatch tables are
+   generated.
+2. Runtime core: interception through traps, the gate, the dispatch
+   table and the header page, runtime stacks and thread identity, signal
+   virtualization (deferred asynchronous signals; leaving the runtime
+   before handlers, tested with `siglongjmp` and thread cancellation;
+   exact handler frames), the engine's own allocator, the runtime window,
+   continuity (token descriptor, reserved descriptors, the virtual
+   descriptor limit, the shared state's read side and the request
+   connection to the keeper), process and thread creation by the engine,
+   `brk`, program seccomp filters run by the runtime.
+3. Namespaces: mount (dir, passthrough and generated backends; the
+   fixed-mount tripwires and the resolution for run-time mounts), user
+   with xattr metadata, capabilities and the virtual no-new-privileges
+   flag, pid (identity mapping, process table, pid 1 as real subreaper,
+   signals to many processes), UTS, time, IPC (keeper objects).
+4. Keeper and engine processes (their native parts also run as plain
+   programs on a Linux host, for tests): the keeper lock and takeover,
+   the state writer, the tracer thread, death cleanup (3.6), generated
+   files served by the keeper, virtual descriptors (4.9).
+5. Conformance testing in CI against real Linux, and measurements on the
+   phone of real work (apt, git, gcc, python) at trap cost.
+
+**Milestone 2: the Android app.**
+6. Bridge and Android engine processes: foreground services, onboarding,
+   session restore, DNS proxy and port table, storage, memory pressure,
+   wake lock, image download and image manager.
+7. Hard link store, the rest of generated `/proc` and `/sys`,
+   observation surfaces (8), unix socket names and long paths.
+
+**Milestone 3: speed.**
+8. Patched syscall sites (4.8): learned patching, the code cache, stub
+   blocks and their retirement, the doorbell.
+
+**Milestone 4: the layers.**
 9. 32-bit (arm) build.
 10. Snapshots and restore (9).
 11. Virtual ptrace (4.7).
 12. cgroup v2, the network helper for nested namespaces, overlay, image
     and FUSE owners; systemd as init.
-13. Display, GPU forwarding, audio, desktop integration.
+13. Display, GPU forwarding and Mesa, audio, desktop integration.
