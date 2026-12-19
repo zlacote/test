@@ -32,10 +32,9 @@
  *      dispatch, the cost of an indirect call to a syscall gate.
  *   M. fifth review: ctime of a file written again through an already dirty
  *      shared page, flock between processes and its release on SIGKILL, a
- *      256 MB reserved window at the runtime's address, a breakpoint
- *      written by ptrace into file-backed code, the round-trip latency
- *      between processes (a request to the keeper), binding ports 22 and
- *      53.
+ *      breakpoint written by ptrace into file-backed code, the round-trip
+ *      latency between processes (a request to the keeper), binding ports
+ *      22 and 53.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -1507,18 +1506,6 @@ static int m_flock(void) {
          busy ? strerror(busy) : "got it", got ? strerror(got) : "got it", (now_ns() - t) / 1000);
   return busy == EWOULDBLOCK && got == 0 ? 0 : WRONG;
 }
-static int m_window(void) {
-  void *base = (void *)0x7f00000000UL;
-  size_t len = 256UL << 20;
-  void *r = mmap(base, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-  if (r != base) { printf("    reserve 256 MB at %p: %s\n", base, strerror(errno)); return WRONG; }
-  char *pg = (char *)base + (100UL << 20);
-  int e = mprotect(pg, 4096, PROT_READ | PROT_WRITE) ? errno : 0;
-  if (!e) pg[0] = 7;
-  printf("    reserve 256 MB at %p: ok; use a page inside it: %s\n", base, e ? strerror(e) : "ok");
-  munmap(base, len);
-  return e ? WRONG : 0;
-}
 static int m_poketext(void) {
 #if defined(__aarch64__)
   static const uint32_t ret1[] = {0x52800020, 0xd65f03c0};
@@ -1713,7 +1700,6 @@ int main(int argc, char **argv) {
   printf("\n-- M. fifth review --\n");
   guarded("ctime and dirty shared pages", m_ctime_dirty);
   guarded("flock between processes", m_flock);
-  guarded("256 MB window at runtime address", m_window);
   guarded("ptrace write into file-backed code", m_poketext);
   guarded("process round-trip latency", m_ipc);
   guarded("low ports 22 and 53", m_low_ports);

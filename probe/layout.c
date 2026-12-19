@@ -30,14 +30,14 @@ int main(void) {
   }
   /* The runtime's whole window in a 32-bit process: reserve, then use a
    * page inside it. */
-  void *w = mmap((void *)0xe0000000u, 16u << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  void *w = mmap((void *)0xe0000000u, 64u << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
   if (w != (void *)0xe0000000u) {
-    printf("  16 MB window at 0xe0000000: %s\n", strerror(errno));
+    printf("  64 MB window at 0xe0000000: %s\n", strerror(errno));
     return 0;
   }
-  char *pg = (char *)w + (8u << 20);
+  char *pg = (char *)w + (63u << 20);
   int e = mprotect(pg, 4096, PROT_READ | PROT_WRITE) ? errno : 0;
   if (!e) pg[0] = 1;
-  printf("  16 MB window at 0xe0000000: reserved; page inside: %s\n", e ? strerror(e) : "ok");
+  printf("  64 MB window at 0xe0000000: reserved; page inside: %s\n", e ? strerror(e) : "ok");
   return 0;
 }
