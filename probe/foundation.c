@@ -35,6 +35,10 @@
  *      breakpoint written by ptrace into file-backed code, the round-trip
  *      latency between processes (a request to the keeper), binding ports
  *      22 and 53.
+ *   N. GPU frames: whether the memory of an Android graphics buffer (the
+ *      kind the display takes without a copy) can be given to the GPU
+ *      kernel driver that Mesa's Adreno driver uses (/dev/kgsl-3d0), so
+ *      frames rendered by Mesa could reach the screen without a copy.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -78,6 +82,9 @@
 #include <sys/file.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#endif
 
 #define WRONG 250
 #define NR_OPENAT2 437
@@ -1605,6 +1612,90 @@ static int m_low_ports(void) {
   return 0;
 }
 
+/* ---------------- N. GPU frames ---------------- */
+#ifdef __ANDROID__
+/* From the kernel's msm_kgsl.h (stable UAPI of the Adreno driver). */
+struct kgsl_gpuobj_import {
+  uint64_t priv;
+  uint64_t priv_len;
+  uint64_t flags;
+  unsigned int type;
+  unsigned int id;
+};
+struct kgsl_gpuobj_import_dma_buf {
+  int fd;
+};
+struct kgsl_gpuobj_free {
+  uint64_t flags;
+  uint64_t priv;
+  unsigned int id;
+  unsigned int type;
+  unsigned int len;
+};
+#define KGSL_USER_MEM_TYPE_DMABUF 3
+#define IOCTL_KGSL_GPUOBJ_IMPORT _IOWR(0x09, 0x48, struct kgsl_gpuobj_import)
+#define IOCTL_KGSL_GPUOBJ_FREE _IOW(0x09, 0x46, struct kgsl_gpuobj_free)
+
+static int n_ahb_kgsl(void) {
+  AHardwareBuffer_Desc d = {.width = 1920, .height = 1080, .layers = 1,
+                            .format = AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
+                            .usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
+                                     AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY};
+  AHardwareBuffer *b = 0;
+  int e = AHardwareBuffer_allocate(&d, &b);
+  if (e) { printf("    allocate a 1920x1080 display buffer: error %d\n", e); return WRONG; }
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sp)) return errno;
+  e = AHardwareBuffer_sendHandleToUnixSocket(b, sp[0]);
+  if (e) { printf("    send the buffer's handle: error %d\n", e); return WRONG; }
+  /* Collect the descriptors of the handle; the bytes are not needed. */
+  int fds[16], nfd = 0;
+  for (int round = 0; round < 4 && nfd == 0; round++) {
+    char data[4096];
+    char cbuf[CMSG_SPACE(sizeof(int) * 16)];
+    struct iovec io = {data, sizeof data};
+    struct msghdr m = {0};
+    m.msg_iov = &io;
+    m.msg_iovlen = 1;
+    m.msg_control = cbuf;
+    m.msg_controllen = sizeof cbuf;
+    struct pollfd pf = {sp[1], POLLIN, 0};
+    if (poll(&pf, 1, 1000) <= 0) break;
+    if (recvmsg(sp[1], &m, MSG_DONTWAIT) <= 0) break;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c))
+      if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+        int n = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+        for (int i = 0; i < n && nfd < 16; i++) fds[nfd++] = ((int *)CMSG_DATA(c))[i];
+      }
+  }
+  printf("    display buffer allocated; its handle carries %d descriptor(s)\n", nfd);
+  int kg = open("/dev/kgsl-3d0", O_RDWR | O_CLOEXEC);
+  if (kg < 0) { printf("    /dev/kgsl-3d0: %s\n", strerror(errno)); return WRONG; }
+  int imported = 0;
+  for (int i = 0; i < nfd; i++) {
+    char link[64], target[256];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fds[i]);
+    ssize_t n = readlink(link, target, sizeof target - 1);
+    target[n > 0 ? n : 0] = 0;
+    struct kgsl_gpuobj_import_dma_buf db = {fds[i]};
+    struct kgsl_gpuobj_import im = {.priv = (uint64_t)(uintptr_t)&db, .priv_len = sizeof db,
+                                    .type = KGSL_USER_MEM_TYPE_DMABUF};
+    int r = ioctl(kg, IOCTL_KGSL_GPUOBJ_IMPORT, &im) ? errno : 0;
+    printf("    descriptor %d (%s): GPU driver import %s%s\n", i, target, r ? "refused: " : "ok",
+           r ? strerror(r) : "");
+    if (!r) {
+      imported++;
+      struct kgsl_gpuobj_free f = {.id = im.id};
+      ioctl(kg, IOCTL_KGSL_GPUOBJ_FREE, &f);
+    }
+  }
+  close(kg);
+  AHardwareBuffer_release(b);
+  printf("    frames rendered by Mesa can reach the display without a copy: %s\n", imported ? "yes" : "no");
+  return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -1703,5 +1794,10 @@ int main(int argc, char **argv) {
   guarded("ptrace write into file-backed code", m_poketext);
   guarded("process round-trip latency", m_ipc);
   guarded("low ports 22 and 53", m_low_ports);
+
+#ifdef __ANDROID__
+  printf("\n-- N. GPU frames --\n");
+  guarded("display buffer into the GPU driver", n_ahb_kgsl);
+#endif
   return 0;
 }

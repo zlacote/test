@@ -21,7 +21,7 @@ PAGE="-Wl,-z,max-page-size=16384"
 
 "$CC" $TGT -O2 -fPIE -pie $PAGE -o "$OUT/libayanaprobe.so" probe/probe.c
 "$CC" $TGT -O2 -fPIE -pie $PAGE -o "$OUT/libayanatrue.so" android/native/true.c
-"$CC" $TGT -O2 -fPIE -pie -fno-stack-protector $PAGE -o "$OUT/libayanafound.so" probe/foundation.c
+"$CC" $TGT -O2 -fPIE -pie -fno-stack-protector $PAGE -o "$OUT/libayanafound.so" probe/foundation.c -lnativewindow
 # Fixed-address executable at the proposed 64-bit runtime home.
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector -O2 $PAGE \
   -Wl,--image-base=0x7f00000000 -o "$OUT/libayanahigh.so" android/native/high.c
