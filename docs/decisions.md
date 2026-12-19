@@ -560,6 +560,15 @@ symlink elsewhere can point into the mount; resolving every path
 component by component for everyone - slow, and needed only in the rare
 namespaces with run-time mounts.
 
+**D9. The keeper has one tracer thread, one state-writer thread and
+worker threads [2.2].** ptrace belongs to the thread that attached, so all
+tracing must come from one thread; state changes must be applied in
+order by one writer; and slow jobs (an Android DNS answer, a snapshot
+write, a large `/proc` file) must not delay a fork's registration. Found
+here while counting the keeper's roles after the sixth review. *Rejected:*
+one thread for everything - a DNS answer would stall every fork; several
+tracer threads - a tracee answers only to the thread that attached.
+
 **C30. Opening `/proc/<pid>/fd/N` reopens the object, never a name
 [4.9].** bash's `<(command)` passes `/dev/fd/63`, a pipe; a deleted file
 has no name. A real descriptor is reopened through the real
@@ -924,7 +933,8 @@ depends on them, and a container without them pays nothing: the engine
 performs waits only for processes Ayana may stop (a container with
 snapshots, an emulated `cpu.max` or freeze), and sockets with timeouts
 are virtual only there. The sixth outside review argued for removing
-them altogether; the author decides (H).
+them altogether; the author decided to keep them as this layer, built
+last.
 
 **E2. UI process separate from engine processes [2.2].** Android kills a
 dying app process together with its child processes; container processes
@@ -1309,20 +1319,5 @@ for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
 
 - Store-policy acceptance of `specialUse` for distribution through Google
   Play is unknown until submission; other stores have no such review.
-- Whether snapshots (9) stay in the design. The sixth outside review
-  argued for removing them: they are the most complex part and each
-  round of device probes met a new obstacle (pointer authentication,
-  swap, and future CPU features such as memory tagging and shadow stacks
-  that may need kernel help to restore). Against removal: the decisive
-  obstacle so far came from a probe bug, every other one has a measured
-  answer, and the layer is separable (E1), so the foundation (steps 1-9)
-  is the same either way. Checked against the review's "already on new
-  phones": memory tagging exists on Pixel 8 and later, but Android keeps
-  it off unless an app asks for it in its manifest (Ayana does not), and
-  a Linux program that enables it for itself can have its tags saved
-  and restored through ptrace, which needs no checkpoint kernel; shadow
-  stacks (GCS) entered Linux in 6.13, are enabled by a program for
-  itself, and their content can be written back by a program that
-  enables writing; Android's own return protection is a software shadow
-  stack inside Android's code, not in Linux programs. Asked of the
-  author.
+- (Decided by the author: snapshots stay, as a separable layer built last,
+  E1.)

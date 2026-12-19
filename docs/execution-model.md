@@ -159,6 +159,15 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
   state with them. Tracing is attached without `PTRACE_O_EXITKILL`, so if
   the keeper itself is killed its tracees just lose their tracer and run
   on.
+- **The keeper's work is split over threads by what must not wait for
+  what.** ptrace belongs to a thread, not a process: only the thread that
+  attached may stop, read, resume and wait for a tracee, so one tracer
+  thread does all tracing (freezes, cleanup, debuggers, cgroup freezes).
+  One writer thread applies all state changes in order, so a fork's
+  registration never waits behind slower work. Worker threads serve
+  generated files, DNS answers (Android's resolver can take tens of
+  milliseconds) and snapshot writing. An engine that takes the role over
+  (below) starts the same threads.
 - **Who is keeper is decided by a lock, not by watching.** The keeper role
   belongs to whoever holds an exclusive `flock` on a lock file; the kernel
   releases it the moment its holder dies, SIGKILL included (device probe
