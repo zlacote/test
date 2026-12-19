@@ -141,14 +141,21 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
     Android does not take the others with it; the setting shows the measured
     cost per session.
   The default is *separate*: at ~4 MB per session the protection costs
-  almost nothing. A container that runs its own init (systemd) lives in
+  almost nothing. An engine lives as long as any process it started
+  lives, not as long as its terminal tab: closing a tab ends nothing that
+  Linux would keep running (a job started with `&`, `nohup`, `tmux`, an
+  agent); its foreground service ends when its last process is gone. A container that runs its own init (systemd) lives in
   one engine with all its sessions: its pid 1 must be a real ancestor of
   every process in it so that the kernel hands it orphans (3.3), and on
   Linux its death ends the whole container anyway. Different containers
   still run in different engines.
 - **Keeper process**: one per app, lean like an engine, with a foreground
-  service. It has two roles, both of the kind that must have exactly one
-  holder:
+  service. It is to the containers what a kernel is to processes for
+  everything they share: the one writer of shared state, the one tracer,
+  the server of generated files, and the owner of shared objects. What a
+  process does alone (its own syscalls, its memory, its descriptors)
+  never goes through it. Two of its roles are of the kind that must have
+  exactly one holder:
   - the only real ptrace tracer of container processes: death cleanup
     (3.6), snapshot freezes (9), cgroup freezes (3.4), debuggers (4.7);
   - the only writer of the shared state (4.5): processes read it directly
@@ -172,11 +179,16 @@ libraries or Android APIs is a helper or the bridge, not the runtime.
   belongs to whoever holds an exclusive `flock` on a lock file; the kernel
   releases it the moment its holder dies, SIGKILL included (device probe
   M). Every engine waits for the lock in the background; when the keeper
-  dies, exactly one engine gets it and takes over both roles at once
-  (tracing and state writes), and a new keeper process started later
-  waits for the lock in turn and takes the roles back when the engine
-  releases them. Two keepers can never act at the same time, whatever the
-  timing. A keeper of the keeper would not help: a process can have only
+  dies, exactly one engine gets it and takes over all of the keeper's
+  work at once. The role is not handed back: the engine keeps it until it
+  ends (when its last process is gone) and releases the lock by ending; a
+  new keeper process, started when Android allows it (an app may not
+  always start a foreground service from the background), simply waits
+  for the lock like every engine. No hand-over protocol exists, and two
+  keepers can never act at the same time, whatever the timing. The new
+  holder rebuilds what lived only in the old holder's memory from the
+  shared state: it reopens pidfds (3.6), binds the DNS proxy's real port
+  anew and updates the port table (3.5), and attaches as tracer. A keeper of the keeper would not help: a process can have only
   one tracer, so a standby cannot be attached in advance (the remaining
   window is in 10). The keeper is the least likely victim: tiny, with a
   foreground service. Tracing processes that are not its descendants is
@@ -300,7 +312,18 @@ time and are shared through the shared state file.
   `/proc`, and applies it in virtual ptrace exactly as Linux applies it to
   the container's users (root may still attach).
 - exec honours virtual setuid/setgid bits and file capabilities (sudo, su,
-  passwd, ping work as on Linux).
+  passwd, ping work as on Linux), and then sets `AT_SECURE` in the
+  auxiliary vector the runtime builds, as the kernel does, so glibc
+  ignores `LD_PRELOAD` and similar variables for the privileged program.
+- **The no-new-privileges flag is virtual.** The runtime must set the real
+  flag before it installs its own seccomp filter (an app has no
+  `CAP_SYS_ADMIN`; device probe S), so the real flag is always 1, while
+  Linux programs start with 0 and sudo, su and polkit check it (sudo
+  refuses to run with it set). `PR_SET_NO_NEW_PRIVS`,
+  `PR_GET_NO_NEW_PRIVS` and `NoNewPrivs` in `/proc/<pid>/status` use the
+  virtual flag, which is inherited across fork and exec, and a set flag
+  disables virtual setuid, setgid and file capabilities at exec, as on
+  Linux.
 - Permission checks are emulated for non-root virtual users, because the
   real kernel sees one owner (the app) for every file and would allow
   everything. Checked: the object and its parent directory for every
@@ -314,6 +337,17 @@ time and are shared through the shared state file.
 - Files reached through `passthrough` rows (shared storage) appear owned by
   the default user, so the user's own photos and downloads are editable
   without sudo.
+- **Device nodes made with `mknod`** (debootstrap and podman make `/dev`
+  inside their trees) are files on disk whose device numbers are virtual.
+  Opening one opens what Linux would: the device numbers are looked up in
+  a table, the common devices (`/dev/null`, `zero`, `full`, `random`,
+  `urandom`, `tty`, `ptmx`) open the phone's real nodes, Ayana's emulated
+  ones (`/dev/kmsg`, `/dev/console`, `/dev/fuse`) open those, and any other
+  number fails with ENXIO, as a device without a driver does. Device
+  nodes and hard-link names (11) are the files whose real type differs
+  from their virtual one; the keeper keeps their inode numbers in a table
+  in the shared state, so `getdents64` corrects their type with one
+  lookup per entry instead of reading every file's xattrs.
 - Per-file virtual metadata (owner, group, mode bits including setuid,
   device numbers, file capabilities, other `security.*`/`trusted.*`
   attributes) in xattr `user.ayana.*` on the file itself. Image extraction
@@ -349,6 +383,19 @@ time and are shared through the shared state file.
   first process of a pid namespace sees itself as 1, and a process restored
   from a snapshot keeps its old number while its real one is new. Such
   processes are marked "translated" in the shared state; only they pay.
+- **Signals and priorities addressed to many processes stay inside the
+  container.** All of the app's processes (the UI, the keeper, every
+  engine and helper, every container) run under one Android uid, so the
+  kernel would let `kill(-1, SIGTERM)` (systemd's and `killall5`'s way of
+  shutting a system down) reach the whole app. `kill` and the other calls
+  that name processes are engine syscalls; for every "many processes"
+  form (`kill(-1)`, `kill(0)`, `kill(-pgid)`, `setpriority` and
+  `ioprio_set` for a process group or a user) the engine walks the
+  process table of the caller's pid namespace, applies Linux's rules
+  (never the namespace's init, never the caller for -1, virtual
+  permissions) and signals each target by its own number. The first
+  process of every container starts a session of its own, so no real
+  process group or session spans a container and an Ayana process.
 - **A new real number can collide with a kept virtual one.** After a
   restore the kernel hands out real numbers without knowing the virtual
   ones in use, so a new process may get real number 4242 while a restored
@@ -387,21 +434,20 @@ time and are shared through the shared state file.
   runtime's handler trampoline (4.4) before the program's handler runs.
 
 ### 3.4 IPC, UTS, time, cgroup
-- SysV shared memory, semaphores (with `SEM_UNDO`), message queues and POSIX
-  message queues and shm: emulated over files in the `/dev/shm` directory
-  backend plus shared futexes (verified). Two levels, like every shared
-  thing in Ayana:
-  - the directory of objects (keys, ids, owners, modes; created and
-    removed by `*get` and `IPC_RMID`, rare) is shared state, written by the
-    keeper;
-  - an object's content (semaphore values, queued messages, attach counts,
-    the undo values of each process) lives in the object's own file and is
-    changed directly by the processes that use it, under the object's lock
-    (a PI lock, handed over with owner-died when a holder is killed,
-    verified), with the change written as a record first and completed by
-    the next holder if the writer died in the middle. One `semop` on
-    several semaphores is therefore as atomic as on Linux, and a busy
-    semaphore costs no request to the keeper.
+- SysV shared memory, semaphores (with `SEM_UNDO`) and message queues are
+  objects of the keeper, as they are objects of the kernel on Linux: the
+  `*get`, `semop`, `msgsnd`/`msgrcv` and `shmctl` calls are requests to
+  it (a waiting `semop` or `msgrcv` waits in the keeper, and is cancelled
+  as Linux does when a signal arrives); undo values are kept by the
+  keeper per process. SysV shared memory segments are files in the
+  `/dev/shm` directory backend that `shmat` maps, so the memory itself is
+  shared directly. POSIX semaphores and shared memory need nothing:
+  glibc builds them over files in `/dev/shm` and futexes (verified).
+  POSIX message queues are keeper objects like SysV queues. Cost: one
+  round trip (~16 us) per semaphore operation, which only old software
+  still uses in hot paths (PostgreSQL, for one, uses POSIX semaphores).
+  So no lock in Ayana is shared between processes and needs recovery
+  when its holder is killed.
   Their cleanup at death is part of 3.6.
 - Hostname and domain name: virtual, per UTS namespace.
 - Time namespace and clock changes: a virtual clock offset. The vDSO reads
@@ -431,7 +477,8 @@ time and are shared through the shared state file.
   and reaches the outside through real sockets of the first namespace
   (address translation, as a NAT router would). It also answers DNS at the
   same address as the first namespace's proxy (below), inside each nested
-  namespace. This includes namespaces
+  namespace that has a route out; an isolated one (systemd's
+  `PrivateNetwork=`, `--network=none`) gets no answer, as on Linux. This includes namespaces
   that only have a loopback interface: their ports must not collide with
   the first namespace's, so they cannot simply use real loopback sockets.
   Sockets of such namespaces are virtual descriptors (4.9) backed by a
@@ -466,6 +513,24 @@ time and are shared through the shared state file.
   phone's own addresses), and an entry bound to a specific address takes
   precedence for that address, as the kernel's lookup does. Only other
   apps and other devices see the real port.
+- **Unix sockets.** Abstract names (`@/tmp/.X11-unix/X0`, D-Bus, systemd)
+  belong on Linux to a network namespace; on the phone the first
+  namespace is the one all apps share, so two containers (or a sandbox
+  with its own namespace) would collide, and another app could hold a
+  name. The port table above carries them too: (namespace, the program's
+  name, up to the full 107 bytes) maps to a short real name the engine
+  chose, in both directions (`bind`, `connect`, `sendto`; `getsockname`,
+  `getpeername`, `accept`, `recvfrom`, `/proc/net/unix`). Path sockets
+  live in the container's files, so they are separate anyway, but the
+  kernel limits a socket path to 108 bytes and the real path starts with
+  the app's directory: the engine binds and connects through the parent
+  directory's descriptor (`/proc/self/fd/<dir>/<name>`, ~20 bytes plus
+  the name; device probe S), the way systemd and QEMU reach long paths,
+  and reports the program's own path back. A name too long even for that
+  (over ~85 bytes in a single component) is bound by the keeper on a
+  copy of the socket from a thread whose working directory is the
+  socket's directory (a thread can have its own; a socket bound once is
+  bound for every copy).
 - **DNS goes through Android's own resolver.** `/etc/resolv.conf` names a
   DNS proxy on a loopback address that no Linux software claims
   (127.0.0.35; not 127.0.0.53, which systemd-resolved takes if the user
@@ -497,12 +562,11 @@ killer), when no code of the victim runs.
   deaths) are ordinary exit syscalls that the runtime sees; it walks the
   thread's robust list then.
 - **Cleanup that needs only the process number: by pidfd.** Undo values,
-  attach counts and queue registrations are kept inside the objects
-  themselves, per process (3.4), as Linux keeps them in the kernel. The
-  first time a process acquires one, it tells the keeper, which holds a
-  pidfd of it; when the pidfd reports the death, the keeper applies the
-  undo values, drops the attachments and registrations under each
-  object's lock, and marks the process's row cleaned. No tracing. A
+  attach counts and queue registrations are kept by the keeper, which
+  owns these objects (3.4), as Linux keeps them in the kernel. The
+  keeper holds a pidfd of every process that has any; when the pidfd
+  reports the death, it applies the undo values, drops the attachments
+  and registrations, and marks the process's row cleaned. No tracing. A
   keeper that takes the role over (2.2) opens pidfds for all rows anew
   and checks each process's start time against its row, so a death during
   the takeover is still found and a reused number is never mistaken for
@@ -604,10 +668,22 @@ token never appears in them (4.5).
     close, dup, poll and select, the copy calls, socket I/O). Most of the
     time the kernel does all of their work, but a descriptor may be
     virtual (4.9), and only these syscalls can touch one.
-  Everything else (brk, private anonymous mmap at an address the kernel
+  `brk` is an engine syscall too: the kernel places the program break
+  after the executable it ran, which is the runtime (verified: right
+  after its window), so the engine keeps the program's break itself,
+  after the program's own data and with the same randomisation, growing
+  it with fixed mappings and failing it where Linux would. glibc calls it
+  rarely (it grows the heap in large steps).
+  Everything else (private anonymous mmap at an address the kernel
   chooses, futex wakes, sched_yield, getrandom) is never trapped; the
   filter tells these apart by arguments (`MAP_FIXED`, a descriptor).
   There is no hand-written list: adding a syscall is adding a table row.
+- A trap is dispatched through the same dispatch table as a patched site
+  (4.8): there is one place that decides where a syscall goes, so virtual
+  descriptors, a program's filter, the doorbell (4.8) and everything else
+  behave the same on code that is patched, cannot be patched (Thumb,
+  JIT), or is not patched yet. Patching only removes the trap's cost; no
+  part of Ayana depends on it.
 - Each trap teaches the engine a syscall site, which is then patched
   (4.8). A patched site calls through the process's dispatch table (4.8):
   engine syscalls reach the engine without a trap; a descriptor syscall
@@ -662,9 +738,26 @@ token never appears in them (4.5).
   `sigaltstack` is virtual: recorded, returned by queries, and used by the
   trampoline when it builds the program's frames (4.4). Verified: a trap
   on a 2 KB stack crashes without an alternate stack and works with one.
-- The first instructions switch to a **runtime stack** owned per thread
-  (both stacks come from the runtime's window, 4.5, and are reclaimed when
-  the thread is gone). Nested traps continue on the same runtime stack.
+- The first instructions switch to a **runtime stack**. Both stacks come
+  from the runtime's window (4.5). Nested traps continue on the same
+  runtime stack.
+- **Finding the thread without a syscall.** A trap arrives on the
+  thread's own alternate stack, whose address identifies the thread. A
+  patched site arrives on the program's stack, and the thread register
+  belongs to the program, so the engine takes any free runtime stack from
+  a lock-free pool there, and learns which thread it serves only when the
+  call needs per-thread state (the signal mask, for instance): in a
+  process with one thread (the runtime creates every thread, so it
+  knows) at once, otherwise with `gettid` (~0.2 us).
+- **A thread that exits gives its stacks back without standing on them.**
+  It blocks all signals (so no signal frame can be written to its
+  alternate stack any more), marks both stacks free, switches back to
+  the program's own stack, which stays valid until the kernel has
+  finished the exit, and makes the exit syscall from there.
+- The runtime's own code is built with branch-target protection but
+  without return-address signing: it switches the signing keys off at
+  exec in containers with snapshots (9), and a function that signed its
+  return address before that could not return.
 
 ### 4.4 Signal virtualization
 - The real SIGSYS belongs to the runtime. The program sees a complete
@@ -765,12 +858,12 @@ token never appears in them (4.5).
     draft, edits the draft and switches the word in one atomic store. A
     keeper killed in the middle leaves an intact active copy; whoever
     takes the role next (2.2) discards the draft.
-  What is not structure but the content of shared objects (semaphore
-  values, queued messages, 3.4) is changed by the processes themselves
-  under the object's PI lock, which the kernel hands over with owner-died
-  when its holder is killed (verified); the runtime's own locks always
-  hold real kernel thread ids, so the kernel can always interpret them,
-  also in restored processes.
+  Every table can grow: a table that fills is written anew, larger, by
+  the keeper, and readers that see the new size in the header remap it,
+  so there is no fixed limit on processes, mounts or objects. Every field
+  has a fixed width (no `long`, no pointers), so 64-bit and 32-bit
+  processes, and the 64-bit keeper reading a 32-bit process's records
+  (below), see one layout.
 - **The runtime's state inside one process** (virtual credentials, signal
   dispositions, descriptor records) follows the same rules: per-thread data
   is touched only by its own thread; process-wide data uses an active and a
@@ -824,11 +917,13 @@ token never appears in them (4.5).
   a 39-bit address space stays above ~0x7fc0000000) and inside every
   Android arm64 address space (39 bits or more).
 - **All of the runtime's memory lies in one window** that starts at that
-  address: 2 GB in a 64-bit process, 64 MB in a 32-bit one. It holds the
+  address: 1 GB in a 64-bit process (2 GB below the lowest possible
+  stack, which leaves Linux's room for a large stack limit), 64 MB in a
+  32-bit one. It holds the
   runtime's code and data, the header page (4.8), the engine's heap (5),
   and per thread a runtime stack and an alternate signal stack (64 KB
-  each with guard pages in a 64-bit process; over ten thousand threads
-  fit). One window is what makes the runtime invisible and
+  each with guard pages in a 64-bit process; the alternate stack is sized
+  from the kernel's `AT_MINSIGSTKSZ`; about eight thousand threads fit). One window is what makes the runtime invisible and
   separable: `/proc/<pid>/maps` leaves it out (8), snapshots skip it (9),
   and the filter can test "inside the runtime" with two comparisons. The
   window is part of the runtime's own image (zero-initialised data), so
@@ -838,9 +933,10 @@ token never appears in them (4.5).
   top-down area is randomised over tens of gigabytes on a 39-bit address
   space (on the device one run placed the vDSO at 0x75b9801000, far below
   the runtime, another near it). Untouched pages cost no memory. Verified
-  on the device: an executable carrying the 2 GB window in its image ran
-  20 of 20 times with nothing else inside the window; a 32-bit process
-  reserves the 64 MB window at 0xe0000000. A thread that cannot
+  on the device: an executable carrying a 2 GB window in its image ran 20
+  of 20 times with nothing else inside the window (the probe now carries
+  the 1 GB window); a 32-bit process reserves the 64 MB window at
+  0xe0000000. A thread that cannot
   get its stacks (the window is full) is refused at creation with EAGAIN,
   as Linux refuses threads at its own limit. Fixed mappings into the
   window are refused (10).
@@ -1013,12 +1109,20 @@ runtime's entry points, at offsets that never change between app
 versions. Stubs read only from there, so a cache file written by one
 version of Ayana serves the next one; the cache files carry a format
 number, and a file with another number is regenerated from its list of
-learned sites (the sites themselves stay learned). Because the table's
-address is one word, it also serves as a doorbell: the keeper can ask a
-process to do something in its own context (page memory out, 9) without
-stopping it, by writing that word (`process_vm_writev`) to a table whose
-entries first do the work and then set the word back; the next syscall
-of any of its threads does it.
+learned sites (the sites themselves stay learned).
+
+**The doorbell.** The table's address is one word, and nothing but the
+doorbell ever changes it (conditions change entries inside the table).
+So the keeper can ask a process to do something in its own context (page
+memory out, 9) without running anything inside it: while the process is
+stopped anyway (at the end of a snapshot's freeze, so no thread races the
+write), it leaves the work in the process's records and writes the word
+to point at a fixed second table, every entry of which leads to one
+function. The first syscall of any thread after the resume sets the word
+back to the process's own table, takes the work with one atomic exchange
+(so exactly one thread does it) and then continues with its own syscall
+through the own table. Trapped and patched syscalls both pass through
+the table (4.2), so it works on every kind of code.
 
 **Where stubs live.** A branch stores a distance, not an address, so for
 one cache file to serve every process the distance from each site to its
@@ -1054,21 +1158,27 @@ Another thread may be inside the block at that moment, so the range is
 handed over only when no thread can still execute there:
 - after the sites are returned to their original code, no thread can
   enter the block any more;
-- a thread that is in the runtime (in the engine, or in the kernel
+- a thread that is in the runtime (in the engine, or asleep in the kernel
   through the gate) would come back to the block's last three
-  instructions (restore the three registers, branch back to the site). A
-  thread returning to a retired block instead resumes through
-  `rt_sigreturn` with a frame the runtime builds: the only way to set
-  every register and the address at once without passing through the
-  block;
-- a thread that is executing the block's few instructions itself was
-  preempted there or is about to leave. The engine reads each thread's
-  state without stopping it (`/proc/self/task/<tid>/syscall` gives a
-  thread that is not running its user address; device probe R) and
-  waits until every thread has been seen outside the block once; it
-  cannot come back. Then the mapping is made.
-Nothing is stopped or interrupted, so no thread's sleeping syscall is
-disturbed; the program's mapping call only takes a little longer, once.
+  instructions. The gate and the engine's exit check one word after
+  every return from the kernel (non-zero only while a retired block
+  exists, so it costs one load); a thread whose return address lies in a
+  retired block resumes instead through `rt_sigreturn` with a frame the
+  runtime builds, the only way to set every register and the address at
+  once without passing through the block. Its site's address comes from
+  the runtime's own record of the block, not from the block;
+- a thread executing the block's few instructions itself cannot be seen
+  without stopping it: the kernel shows the user address of a sleeping
+  or stopped thread, but only "running" for one that runs or waits for a
+  CPU (device probes R and S). So the keeper briefly stops only the
+  threads that are not asleep (their state is readable), moves any of
+  them that is inside the block to the equivalent state at its site
+  (the stub's saved registers taken back, the address set to the site,
+  whose original instruction then traps), and resumes them. A thread
+  that is not asleep is not inside a sleeping syscall, so the stop
+  interrupts nothing; the one exception is listed in 10.
+Then the mapping is made. The program's mapping call takes a little
+longer, once.
 
 **The stub contract.** A syscall may change no register except x0, and
 the runtime is billions of bytes away, beyond a branch's reach (128 MB),
@@ -1138,7 +1248,8 @@ Rules:
   executable: what ld.so asked for, done the only allowed way.
 - 32-bit ARM code: the trap tells in which instruction set the `svc` ran.
   Sites in ARM (A32) code are 4-byte instructions and are patched the same
-  way (a branch reaches 32 MB). Sites in Thumb code are not: a Thumb `svc`
+  way, with the 32-bit conventions: the syscall number is in r7, the
+  stub keeps the stack 8-byte aligned, and a branch reaches 32 MB. Sites in Thumb code are not: a Thumb `svc`
   is 2 bytes and a branch that reaches a stub is 4, and widening it would
   overwrite the neighbouring instruction, which another branch may target.
   Thumb sites trap every time for every trapped syscall, descriptor
@@ -1233,16 +1344,22 @@ program's `dup2(5, 1)` or fork copies it like any descriptor:
   through the engine, which reports the bits Linux would set (an epoll
   set registers the placeholder for reading in the kernel; nested epoll
   sees "readable" in both);
-- **the keeper's own placeholders survive the keeper.** It keeps its ends
-  of all of them in a descriptor store: a socket whose queue holds the
-  descriptors (250 per message) and which every engine also holds, so the
-  queue outlives the keeper; the open files they stand for are records in
-  the shared state. Whoever takes the keeper role (2.2) takes them out of
-  the store and serves on; a program sees nothing. systemd keeps
-  descriptors of services across restarts the same way (its file
-  descriptor store). An external owner that dies is different: Linux
-  shows the death of a FUSE server as errors (ENOTCONN), and so does
-  Ayana (10);
+- **when the keeper dies, its placeholders are reconnected where they
+  are used.** The open files they stand for are records in the shared
+  state (owner, path, offset, cookie), so nothing about them is lost;
+  only the keeper's socket ends close, and the placeholders report a
+  hang-up (device probe S: the cookie stays the same). Reads and seeks
+  never touch the placeholder, so they simply go to the new keeper over
+  the thread's connection. A process that waits on the placeholder sees
+  the hang-up in the engine (its waits pass through the engine), asks
+  the new keeper for a fresh socket for the same open file, puts it under
+  the same number (`dup3`, its own descriptor, in its own context) and
+  goes on waiting; a process that receives such a placeholder recognises
+  it by its unchanged cookie and does the same. A record whose holders
+  have all died is removed when the keeper learns of their deaths (3.6).
+  The old keeper dying costs, at most, these reconnections; Ayana keeps
+  no store of descriptors (an earlier design kept the keeper's ends in a
+  socket queue, from which a closed one can never be removed);
 - a socket with a timeout and a `signalfd` stay real kernel objects; only
   their timed calls and their reads pass through the engine.
 
@@ -1692,7 +1809,13 @@ debugger.
   saved as "about to perform this syscall at its site", with its deadline;
   at restore it performs it again with the remaining time. Any other
   runtime work is short and never waits, so the freeze lets such a thread
-  run to the boundary first. The snapshot never contains a half-done
+  run to the boundary first: the keeper sets a "stop at the boundary" bit
+  in the word every runtime exit already checks for deferred signals
+  (4.4), and releases all threads that were caught inside the runtime at
+  once (one of them may hold a runtime lock another needs; runtime locks
+  are never held across waits, so together they always finish). Each
+  stops itself at its exit, before returning to the program, by sending
+  itself a stop that the keeper, as tracer, receives and holds. The snapshot never contains a half-done
   runtime operation; shared tables are taken from their active copies.
 - **Restore**: an engine recreates the process tree in order (parents before
   children, sessions and process groups), maps memory, recreates
@@ -1822,15 +1945,22 @@ the container's control or has no emulation that would be correct.
   audio, the GPU device or the network outside (9).
 - A fixed mapping requested inside the runtime's window (4.5) fails with
   ENOMEM. Over a stub block it succeeds; the sites that used the block
-  then trap (4.8).
+  then trap (4.8). To hand the block over, the keeper briefly stops the
+  process's threads that are not asleep; a thread that enters a sleeping
+  syscall in that very instant sees what a stop does to it (an EINTR from
+  `epoll_wait`, a slightly longer `select`), once.
+- A program's own seccomp sandbox (4.2) does not hold against code that
+  jumps into the runtime's gate on purpose, because the gate must be
+  allowed for Ayana to work; an exploit inside a sandboxed renderer could
+  use it. Ayana's protections are against accidents, not attacks (A3).
 - If Android kills the keeper and, in the same moment, a process that
   holds a robust mutex in memory shared with others dies from outside (or
   the keeper dies together with an engine), its robust list is not walked:
   only a tracer can read a dead process's memory, a process can have only
   one tracer, so no second keeper can stand by; the window is the
   milliseconds until an engine takes over (2.2). Semaphore undo values,
-  attachments and queue registrations are not affected: they live in the
-  objects, and the next keeper finds every death (3.6).
+  attachments and queue registrations are not affected: they are in the
+  shared state, and the next keeper finds every death (3.6).
 - A program that reads the CPU's identification registers itself (the
   kernel answers those instructions directly) sees pointer authentication,
   which the container's CPU otherwise does not offer (9).
@@ -1873,7 +2003,7 @@ the container's control or has no emulation that would be correct.
 | `io_uring_*` (killed) | ENOSYS: libraries fall back to ordinary I/O |
 | `futex_waitv` (killed) | emulated over ordinary futexes |
 | memory policy (`mbind` family), `kcmp`, fanotify, keyrings, `memfd_secret` (killed) | emulated where a program can observe a difference (keyrings, kcmp, fanotify over inotify); neutral success for pure placement hints (mbind) |
-| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented as a regular file with the right link count in every operation (stat, lstat, readlink, readdir `d_type`, opens with `O_NOFOLLOW`, `RESOLVE_NO_SYMLINKS`, `AT_SYMLINK_NOFOLLOW` calls); the store is hidden from listings. The first link turns a file into a store entry in one atomic step: a symlink to itself is prepared at the store name and the two names are exchanged (`renameat2` `RENAME_EXCHANGE`; verified on the device), so the file never disappears. The link count lives on the store entry; a kill between steps can only leave it too high, and the start-of-container check recounts store links (one pass over symlinks into `/.ayana`) and removes orphans before any program runs. Link counts and store removals are changed only by the keeper, on request, so two processes linking and unlinking the same file at once (pnpm, cargo, git) cannot lose an update. Every store link's target begins with the container's store prefix, which carries a random per-container token; the engine recognises a store link by that prefix wherever it meets one and opens the entry through its descriptor of the container's store, so names keep working inside a chroot (debootstrap, podman), where the kernel would read the absolute target inside the chroot. `O_TMPFILE` (an unnamed file that `linkat` may give a name later; git, dpkg and systemd use it) is a hidden file in the store from the start: `linkat` names it like any store entry, and if no name is ever given it is removed when its last holder is gone (the keeper learns of holders' exits; the start-of-container check removes leftovers) |
+| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented as a regular file with the right link count in every operation (stat, lstat, readlink, readdir `d_type`, opens with `O_NOFOLLOW`, `RESOLVE_NO_SYMLINKS`, `AT_SYMLINK_NOFOLLOW` calls); the store is hidden from listings. The first link turns a file into a store entry in one atomic step: a symlink to itself is prepared at the store name and the two names are exchanged (`renameat2` `RENAME_EXCHANGE`; verified on the device), so the file never disappears. The link count lives on the store entry; a kill between steps can only leave it too high, and the start-of-container check recounts store links (one pass over symlinks into `/.ayana`) and removes orphans before any program runs. Link counts and store removals are changed only by the keeper, on request, so two processes linking and unlinking the same file at once (pnpm, cargo, git) cannot lose an update. Every store link's target begins with the container's store prefix, which carries a random per-container token; the engine recognises a store link by that prefix wherever it meets one and opens the entry through its descriptor of the container's store, so names keep working inside a chroot (debootstrap, podman), where the kernel would read the absolute target inside the chroot. `O_TMPFILE` (an unnamed file that `linkat` may give a name later; git, dpkg and systemd use it) is a hidden file in the store from the start: `linkat` names it like any store entry, and if no name is ever given it is removed when its last descriptor is closed: a process holding one has its descriptor-management entries switched (as for hard-link names, 8), so every `close`, `dup` and inheritance is seen, and the keeper counts the holders, also learning of deaths (3.6); the start-of-container check removes leftovers |
 | Syscalls the platform kills (SIGSYS) | per the syscall table: emulated, or ENOSYS where every program has a fallback |
 | `clone3` | ENOSYS (4.5) |
 | `/proc` entries denied | `generated` backend (8) |

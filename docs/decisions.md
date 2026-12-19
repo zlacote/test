@@ -180,7 +180,9 @@ would build (the site as instruction pointer), makes every verdict exact;
 the kernel's copy still decides the untrapped syscalls of unpatched code,
 natively. The program's own TRAP arrives with the program's data (newest
 filter wins, verified) and goes to the program, as on Linux. Found in an
-outside review. *Rejected:* rewriting the program's filter into one
+outside review. Found here (seventh review): code that jumps into the
+gate on purpose bypasses the program's sandbox; recorded as a seam
+(execution-model 10), since Ayana guards against accidents (A3). *Rejected:* rewriting the program's filter into one
 combined with the runtime's - the runtime's rules must not be subject to
 the program's, and the combined program would still be outranked;
 refusing program filters - A2.
@@ -264,10 +266,12 @@ descriptor shared by threads or by a forked child could be read by the
 wrong caller (fifth outside review). A received descriptor is recognised
 by its socket cookie (`SO_COOKIE`, 64 bits, never reused) in a table in
 the shared state (sixth outside review proposed the inode number, which
-the kernel can reuse after wrapping). The keeper keeps its ends in a
-descriptor store, a socket queue held by every engine, so a new keeper
-takes them over (as systemd's file descriptor store keeps services'
-descriptors across restarts).
+the kernel can reuse after wrapping). When the keeper dies its
+placeholders report a hang-up and are reconnected by the processes that
+use them (seventh outside review); v6 had instead parked the keeper's
+ends in a socket queue held by every engine, from which a closed
+descriptor can never be removed, so the queue would only have grown
+(found in the same review). *Rejected as well:* that queue - above.
 History. v5 had a second kind: an `O_PATH` descriptor for generated files
 private to one process, served in the process itself. It needed three
 extra mechanisms: `poll` through the engine because the kernel reports
@@ -340,7 +344,18 @@ blocks, so to it their ranges are free: the engine answers `munmap`,
 mapping over a block returns its sites to their original code and takes
 the range. Retiring a block while another thread is inside it (sixth outside
 review: the fixed mapping could pull the code from under a running
-thread). The review proposed stopping the process's threads; that would
+thread). Corrected in the seventh review: the kernel shows only
+"running" for a thread that runs or waits for a CPU (device probes R and
+S), so such a thread cannot be seen without stopping it; v6 had claimed
+otherwise. The keeper now briefly stops only threads that are not
+asleep (a stop interrupts nothing in them, except in a race recorded in
+execution-model 10) and moves any inside the block back to its site;
+the review's alternative, waiting for the thread's processor time to
+advance by one tick, could still be fooled by a tick that lands inside
+the block. Threads asleep through the gate return through `rt_sigreturn`
+after a one-load check of a "retired blocks exist" word (also the
+review's point). Window size: 1 GB, not 2, to leave Linux's room for a
+large stack limit (the review proposed 512 MB). The review proposed stopping the process's threads; that would
 disturb any thread sleeping in a syscall (EINTR, longer timeouts,
 measured), so instead: the sites are returned to their original code
 first, so no thread can enter; a thread coming back from the runtime to
@@ -488,6 +503,10 @@ only after ENOENT; here the engine recognises it by its target's prefix,
 which carries a random per-container token, whenever it meets one,
 because a chroot may contain its own `/.ayana` (a nested container's
 tree) and then the kernel would open the wrong file without any error.
+Seventh review: an unnamed `O_TMPFILE` must disappear at its last
+close, not at its holder's exit (a long-lived daemon would fill the
+disk); a process holding one has its descriptor-management entries
+switched so every close is seen, and the keeper counts holders.
 
 **C17. Owners of symlinks, FIFOs and socket files in an inode-keyed table
 [3.2].** These objects cannot carry `user.*` xattrs; they must stay real
@@ -568,6 +587,48 @@ write, a large `/proc` file) must not delay a fork's registration. Found
 here while counting the keeper's roles after the sixth review. *Rejected:*
 one thread for everything - a DNS answer would stall every fork; several
 tracer threads - a tracee answers only to the thread that attached.
+
+**C31. The no-new-privileges flag is virtual; a privileged exec sets
+`AT_SECURE` [3.2].** The runtime must set the real flag to install its
+filter (an app lacks `CAP_SYS_ADMIN`; device probe S), and sudo refuses
+to run when it sees the flag set. Seventh outside review.
+
+**C32. Signals and priorities to many processes are expanded by the
+engine inside the namespace; every container starts its own session
+[3.3].** All of the app's processes share one Android uid, so
+`kill(-1, SIGTERM)` from a container's shutdown would reach the UI, the
+keeper and every other container. Seventh outside review.
+
+**C33. Unix sockets: abstract names through the port table; paths
+through the parent directory's descriptor [3.5].** Abstract names are
+per network namespace on Linux and global on the phone; socket paths are
+limited to 108 bytes and the real path is longer. The review first
+proposed a name prefix (it shortens the program's limit) and a shorter
+storage root (it only moves the limit); one table and one path form
+cover all cases, and the rare overlong single name is bound by the
+keeper from a thread with its own working directory. *Rejected:*
+`fchdir` around `bind` - the working directory is shared by threads.
+
+**C34. Device nodes made with `mknod` open what their numbers name;
+files whose real type differs are listed by inode for `getdents64`
+[3.2].** Seventh outside review (device opening); the shared inode list
+also covers hard-link names, found here.
+
+**B25. `brk` is emulated by the engine [4.2].** The kernel puts the break
+after the runtime it executed (verified by the fixed-address probe:
+right after the window), far from where Linux puts a program's heap.
+Seventh outside review.
+
+**B26. Runtime stacks come from a lock-free pool; the thread is
+identified only when needed; an exiting thread frees its stacks from the
+program's stack with signals blocked; the runtime is built without
+return-address signing [4.3].** The seventh outside review found that
+the per-thread lookup by thread id would cost a `gettid` on every patched
+call, that a thread cannot free the stack it stands on, and that
+switching signing keys off in the middle of a signed function breaks its
+return. It proposed identifying threads by the program's thread
+register; rejected, because a program may set that register itself and
+two threads would then share runtime state.
 
 **C30. Opening `/proc/<pid>/fd/N` reopens the object, never a name
 [4.9].** bash's `<(command)` passes `/dev/fd/63`, a pipe; a deleted file
@@ -889,6 +950,23 @@ container forever; pointers between structures - a torn pointer corrupts
 everything reachable from it; SysV operations as keeper requests - a
 round trip on every semaphore operation.
 
+**D10. SysV semaphores, message queues and POSIX message queues are
+keeper objects [3.4].** v5 let processes change them directly under a
+PI lock with a write-ahead record, to spare a round trip per `semop`;
+that kept the only cross-process lock with crash recovery in the
+runtime. Old software alone still uses SysV semaphores in hot paths;
+one round trip (~16 us) per operation is a cost, not a failure, and the
+keeper's own data needs no recovery protocol. Proposed in the seventh
+outside review. *Rejected:* the v5 scheme - above.
+
+**D11. Shared-state tables grow; fields have fixed widths [4.5].** The
+review asked whether the fixed-cell layout means fixed limits. It does
+not need to: a full table is written anew, larger, and readers remap it
+when the header says so. Fixed widths let 64-bit and 32-bit processes
+read the same layout. The lock-free, pointer-free layout itself stays:
+processes read while the keeper writes (the review first proposed
+ordinary keeper memory, then withdrew it for this reason).
+
 **D7. The keeper role belongs to whoever holds an exclusive `flock` on a
 lock file [2.2].** The kernel releases the lock the moment its holder
 dies, SIGKILL included (device probe M; ~0.2 ms on a host). Every engine
@@ -901,6 +979,17 @@ keeper opens pidfds for all registered processes anew and checks their
 start times, so deaths during the takeover are still cleaned up.
 Suggested in an outside review. *Rejected:* watching the keeper's pidfd
 and racing - two winners possible; a keeper of the keeper - D1.
+Seventh review: the role is not handed back; the engine that took it
+keeps it until it ends, and a new keeper process waits for the lock like
+everyone (the review noticed that nothing made the engine let go). A
+new keeper may not even be startable at that moment (Android limits
+starting a foreground service from the background), so the takeover is
+needed, not a luxury; the review's proposal to drop it and restart the
+container instead was withdrawn by the review itself. Whatever lived
+only in the holder's memory is rebuilt from the shared state.
+Also recorded: the keeper is to the containers what a kernel is to
+processes for everything they share (state, tracing, generated files,
+shared objects); what a process does alone never passes through it.
 
 **D6. fork in a multithreaded program: the child treats the vanished
 threads as dead [4.5].** The runtime lives inside the process, so another
@@ -940,6 +1029,10 @@ last.
 dying app process together with its child processes; container processes
 must not be children of the UI. No downside found.
 
+**E15. An engine lives as long as any process it started, not as long
+as its tab [2.2].** Jobs started with `&`, `nohup`, `tmux` outlive their
+terminal on Linux. Seventh outside review.
+
 **E3. Engine grouping is a user setting: one per session (default) or
 shared (with a warning) [2.2]; engines are a fixed pool of 32 declared
 slots.** The author asked for a choice. The default was first "shared", on
@@ -965,7 +1058,11 @@ invisible either: measured on a host, `epoll_wait` returns EINTR and
 signals), while `nanosleep` and `poll` continue exactly. So blocking waits
 are performed by the engine, which knows their deadlines and continues
 them after its own stops, and after a restore (sixth review: only in
-processes Ayana may stop, see E1). B1 does not apply: the
+processes Ayana may stop, see E1). Seventh review: v6 said a thread
+caught inside the runtime "runs to the boundary" without saying how;
+now a bit in the word every runtime exit checks makes it stop itself
+there, and all such threads are released together, since one may need
+a runtime lock another holds. B1 does not apply: the
 tracer is attached only for the milliseconds of a snapshot (or is the
 keeper already, D1). Reads and writes without a timeout continue
 transparently after a stop (verified on a host); sockets with timeouts are
@@ -1099,10 +1196,14 @@ signatures and fault.
 **E13 addition.** The keeper cannot page another process's memory in or
 out with `process_madvise` (EPERM on the device). It brings swapped
 memory back by reading it from outside (`process_vm_readv`; device probe
-Q: 16 MB in 24 ms). For the page-out it rings the process's doorbell: it
-writes the address of a work table into the process's header page
-(`process_vm_writev`), and the process's next syscall pages the memory
-out and restores its table (execution-model 4.8). Running `madvise` in a
+Q: 16 MB in 24 ms). For the page-out it rings the process's doorbell
+(execution-model 4.8): at the end of the freeze, while no thread runs, it
+points the process's table word at a fixed doorbell table; the first
+syscall after the resume restores the word, takes the work with one
+atomic exchange (one thread does it) and continues. The seventh outside
+review found the earlier wording racy (a write into a running process
+could undo a thread's own switch, and two threads could do the work
+twice). Running `madvise` in a
 stopped thread through ptrace worked in probe Q and was rejected (sixth
 outside review): a thread stopped inside a sleeping syscall has a
 restart pending that replaced registers disturb. When memory is short,
