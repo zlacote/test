@@ -9,7 +9,7 @@
  * executable the kernel ran, i.e. the runtime) and exits with 0 only if
  * everything held.
  */
-#define WINDOW (2UL << 30)
+#define WINDOW (1UL << 30)
 
 static char window[WINDOW] __attribute__((aligned(16384)));
 static char buf[65536];
@@ -61,7 +61,7 @@ void _start(void) {
     if (*p) p++;
   }
   static char out[200];
-  long k = put(out, "fixed-address executable ran at 0x7f00000000; 2 GB window mapped with the image: ");
+  long k = put(out, "fixed-address executable ran at 0x7f00000000; 1 GB window mapped with the image: ");
   k += put(out + k, fd < 0 ? "maps unreadable" : intruders ? "OTHER MAPPING INSIDE" : "ok");
   /* where the kernel starts the program break for this executable */
   unsigned long brk0 = (unsigned long)sys4(214, 0, 0, 0, 0);
