@@ -1157,8 +1157,9 @@ for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
   Play is unknown until submission; other stores have no such review.
 - How frames of the native Mesa driver on Adreno reach the screen:
   imported into an Android buffer without a copy (an `AHardwareBuffer`'s
-  memory given to the GPU driver), or copied once per frame. A device
-  probe decides before the native GPU row is built (G9).
+  memory given to the GPU driver), or copied once per frame. Device
+  probe N (a display buffer imported into `/dev/kgsl-3d0` the way Mesa
+  imports memory) decides before the native GPU row is built (G9).
 - Whether snapshots (9) ship in the first release. The author is unsure:
   the feature is unique and very useful, and it is the most complex part.
   The design keeps it (its foundation costs on steps 1-9 are only engine-

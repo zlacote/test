@@ -446,7 +446,8 @@ time and are shared through the shared state file.
   network, without rewriting `resolv.conf` on every change. Copying the
   network's server addresses into `resolv.conf` (the previous design)
   bypassed Private DNS and went stale between a network change and the
-  rewrite. Device probe M checks `rawQuery` (A, AAAA, TXT). If the address
+  rewrite. Verified on the device: `rawQuery` answers A, AAAA and TXT
+  queries for the active network (36-83 ms each). If the address
   cannot be bound (another app holds it), the keeper falls back to writing
   the network's servers.
 
@@ -794,10 +795,11 @@ token never appears in them (4.5).
   top-down mapping are placed; a window mapped by the runtime afterwards
   could find the vDSO already inside it, because the start of the
   top-down area is randomised over tens of gigabytes on a 39-bit address
-  space. Untouched pages cost no memory. The fixed-address device probe
-  carries the 2 GB window in its image and checks over 20 starts that
-  nothing else lands inside it; the 32-bit layout probe reserves the 64 MB
-  window. A thread that cannot
+  space (on the device one run placed the vDSO at 0x75b9801000, far below
+  the runtime, another near it). Untouched pages cost no memory. Verified
+  on the device: an executable carrying the 2 GB window in its image ran
+  20 of 20 times with nothing else inside the window; a 32-bit process
+  reserves the 64 MB window at 0xe0000000. A thread that cannot
   get its stacks (the window is full) is refused at creation with EAGAIN,
   as Linux refuses threads at its own limit. Fixed mappings into the
   window are refused (10).
@@ -1359,8 +1361,8 @@ What a distribution needs beyond the image, as data:
   directory. No environment variable selects them (`VK_DRIVER_FILES` would
   hide drivers the user installs, such as lavapipe). How the native
   driver's frames reach the screen (imported into an Android buffer, or
-  copied once per frame) is measured before that row is built
-  (decisions H).
+  copied once per frame) is measured by device probe N before that row
+  is built (decisions H).
 - Audio: a PulseAudio/PipeWire-compatible server in a helper, output and
   input through AAudio.
 - Desktop integration: clipboard, opening URLs and files (`xdg-open` ->
