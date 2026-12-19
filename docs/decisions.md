@@ -71,8 +71,10 @@ time.
 syscall sites in memory (the accelerator) [principle 9, 4.8].** The author
 judged a translator-only base too slow. Each site of a syscall the engine
 handles is replaced by a branch to a stub, so the syscall reaches the
-engine for tens of nanoseconds instead of a 0.7 us trap; sites of other
-syscalls are never touched (they are not trapped at all, B12). The
+engine for tens of nanoseconds instead of a 0.7 us trap; sites of
+descriptor syscalls get stubs that call through a switchable pointer
+(B18); sites of all other syscalls are never touched (they are not
+trapped at all, B12). The
 translator stays the reference and covers what cannot be patched (32-bit
 Thumb code, code generated at run time). Both call the same
 engine, so there is one truth. Proposed in an outside review; the author
@@ -167,32 +169,61 @@ fail in testing.
 **B11. The native library path is never stored or passed through the
 environment [2.3].** It contains '=' and changes on every app update.
 
-**B12. The filter is generated from the syscall table: it traps what the
-engine handles and nothing else; a process that sets socket timeouts gets
-a small extra filter on all its threads [4.2].** Native speed for the
-80-90% of syscalls the engine never needs (read, write, brk, ordinary mmap
-and futex), in every architecture, including 32-bit Thumb code that cannot
-be patched. Not a hand-written list: the table that describes syscall
-arguments (needed in any design) decides what is trapped. The one case
-where an untrapped call is changed by Ayana's own actions, a socket read
-or write with a timeout interrupted by a snapshot freeze (verified: EINTR),
-is handled exactly: the runtime keeps such timeouts itself and adds a
-TSYNC filter (verified on a host) that routes that process's socket I/O to
-the engine.
-History: first a selective list with argument checks; then "trap
-everything, patch everything" for 64-bit with the list left for 32-bit,
-which the author rightly called a hole (two mechanisms; 32-bit sockets
-inexact around snapshots); then "trap everything" everywhere, with
-pass-through stubs for read/write. An outside review showed that the
-pass-through stubs existed only to cover socket timeouts, cost register
-juggling and a freeze counter on every read and write, and slowed 32-bit
-programs fourfold; the extra filter covers the same case exactly for the
-few processes that need it.
-*Rejected:* trapping everything - every read and write of unpatchable code
-pays a trap, and pass-through stubs were needed; restarting an interrupted
-timed socket call (the pass-through stub's way) - the kernel restarts the
-timeout from zero, so a 5 s timeout could last 9 s; a hand-maintained list
-of trapped syscalls - drifts from the engine.
+**B12. The filter is generated from the syscall table and traps two
+classes: engine syscalls and descriptor syscalls; everything else runs
+untrapped [4.2].** Descriptor syscalls (every call that takes or produces
+a descriptor) must be visible because a descriptor may be virtual (B18).
+After their first trap their sites are patched and go through a pointer
+that, without virtual descriptors, leads straight to the kernel: a few
+nanoseconds. Not a hand-written list: the table that describes syscall
+arguments (needed in any design) decides.
+History: (1) a selective list with argument checks; (2) "trap everything,
+patch everything" for 64-bit with the list left for 32-bit, which the
+author rightly called a hole; (3) "trap everything" everywhere, with
+pass-through stubs for read/write; (4) back to engine syscalls only, plus
+a per-process extra filter (TSYNC) for sockets with timeouts. An outside
+review then showed two faults in (4): read and write also need the engine
+for writable generated files, files of external owners and nested-network
+sockets, which (4) never saw at all; and a seccomp filter can never be
+removed and is inherited by every descendant, so one timed HTTP request in
+python, or systemd (pid 1) writing a cgroup file, would have put every
+later program under the extra filter, and their learned sites would have
+leaked into the shared code cache.
+*Rejected:* trapping only engine syscalls - misses virtual descriptors;
+TSYNC extra filters - irremovable and inherited; giving virtual
+descriptors numbers from a reserved range the filter can test - bash
+moves them to 0, 1, 2 with `dup2` on the first redirection; restarting an
+interrupted timed socket call - the kernel restarts the timeout from zero.
+
+**B18. Virtual descriptors: kernel-held placeholders, a per-process table
+and two switchable pointers in the patched stubs [4.9].** One concept
+covers what were four separate problems (writable generated files, files
+of external owners, nested-network sockets, sockets with timeouts; plus
+`signalfd` with translated numbers). The pointers are switched when the
+first virtual descriptor appears and back when the last goes, so the hot
+path has no test (the kernel's "static key" technique); management calls
+(close, dup, fcntl) go through the engine while the pointers are switched,
+so the table never drifts from the kernel's. Proposed in an outside review
+in stages (a count, then a pointer). *Rejected:* testing a counter in
+every stub - a branch on every call for a rare condition; ptrace syscall
+interception while virtual descriptors exist - tens of microseconds per
+call; the kernel's syscall user dispatch (made for Wine) - per thread, not
+per process, traps every syscall once switched on, and believed absent on
+the device's kernel (device probe L).
+
+**B19. Placeholder kinds [4.9].** A descriptor with an owner process is
+one end of a socket to the owner: the kernel counts its copies across
+fork, dup, passing and death, and the owner reads end-of-file at the last
+close (verified on a host, device probe L), so release on last close is
+exact without any tracking or tracing (an addition here; the review used
+an empty `O_PATH` for these). Readiness is native, so `epoll` (edge
+triggered, nested) is the kernel's own. A descriptor served by the runtime
+alone is an `O_PATH`, on which a stray kernel read or write fails with
+EBADF. *Rejected:* `/dev/null` as placeholder - a stray write would
+silently succeed; `O_PATH` for pollable objects - the kernel refuses it in
+`epoll`, and Ayana would have to reimplement `epoll`; tracking last close
+in shared state - a SIGKILLed holder never decrements, so it would need
+the keeper.
 
 **B17. 32-bit ARM sites are patched where the instruction set allows it
 [4.8].** The trap reports whether a `svc` ran in A32 or Thumb state. A32
@@ -228,7 +259,10 @@ which only the kernel's exec releases; exec must also destroy the other
 threads, reset signal handlers, close close-on-exec descriptors and more,
 each of which would become an emulation that must be exact. The ~1.5 ms
 start cost is mostly loading libraries, which in-process exec would not
-save.
+save. The runtime passes the target as an opened descriptor, not a path:
+no rename can swap the program between check and start, and `fexecve` and
+`execveat` (a program in a memfd, or already deleted) work the same way
+(suggested in an outside review).
 
 **B14. Page size read at start [4.0].** 4 KB and 16 KB devices both exist;
 Debian arm64 binaries are 64 KB aligned and work on both.
@@ -324,19 +358,27 @@ same invisible freeze as snapshots. *Rejected:* enforcement by the runtime
 inside the process; throttling with SIGSTOP/SIGCONT - visible (EINTR, job
 control state).
 
-**C19. Mount points inside a directory backend are permission tripwires
-[4.6].** A path can reach a mount through a symlink (`/etc/mtab ->
+**C19. The container's fixed mount points are permission tripwires; mounts
+made at run time are handled by resolution in the namespaces that hold
+them [4.6].** A path can reach a mount through a symlink (`/etc/mtab ->
 /proc/self/mounts`), `..` or a relative path; checking only the first
 component of absolute paths (the earlier rule) would let the kernel
-resolve into the empty directory under the mount, and a single mounted
-file (`/etc/resolv.conf`) would be read from the image. A mount point is a
-mode-0000 directory (for a file, a symlink to one under `/.ayana`); the app
-cannot bypass permissions, so every route stops there with EACCES, and
-real modes always give the app full access elsewhere (program modes live
-in xattrs), so EACCES means a tripwire. Ordinary paths cost nothing.
-Proposed in an outside review. *Rejected:* resolving every path component
-by component in the runtime - slow, and racy against concurrent renames;
-checking the mount table on every path - still misses symlink routes.
+resolve into the empty directory under the mount. For the fixed mount
+points (empty, never unmounted) a mode-0000 directory stops every route
+with EACCES (verified on the device); real modes elsewhere always give the
+app full access, so EACCES means a tripwire. Mounts made at run time lie
+over live directories that other namespaces and open descriptors still
+use, so the disk is left alone: only processes of a namespace holding such
+a mount resolve with `RESOLVE_NO_SYMLINKS` (a symlink anywhere fails with
+ELOOP), falling back to a component walk that hands any subtree without
+mounts back to the kernel with `RESOLVE_BENEATH`. rmdir, rename and unlink
+of mount points answer EBUSY from the mount table. Proposed in an outside
+review, which first suggested tripwires for every mount and then found
+the flaw itself. *Rejected:* tripwires on run-time mounts - lock out other
+namespaces and open descriptors; a prefix check of the path string - a
+symlink elsewhere can point into the mount; resolving every path
+component by component for everyone - slow, and needed only in the rare
+namespaces with run-time mounts.
 
 **C20. Four backend kinds: dir, passthrough, generated, external (FUSE
 protocol) [3.1].** Eight kinds had duplicates: root filesystem and tmpfs
@@ -361,19 +403,56 @@ shared crash-safe cells for all processes - that would be writing a
 journaling filesystem's concurrency inside every process; one-off
 protocols per kind - FUSE already exists and programs inside the container
 speak it.
+Where the owner's files are real files (overlay layers, storage-framework
+folders), it decides only names and hands the program a real descriptor,
+so reading and mapping run natively (suggested in an outside review).
+
+**C23. A file of an external owner is mapped through one memfd per open
+file, shared by every process that maps it [4.9].** Executing and mapping
+need kernel memory behind the file. The review proposed a memfd per
+mapping process, written back at `msync`, unmap and exit, with a seam for
+two processes mapping one file. One shared memfd held by the owner removes
+the seam: mappings see each other's writes at once, as through Linux's page
+cache, and write-back timing is the same as FUSE's. The remaining cost is
+memory for very large mapped files (execution-model 10).
+
+**C25. Generated files whose content changes are virtual descriptors,
+produced anew on every read from the start [4.9].** `top`, `ps` and `free`
+keep `/proc/stat`, `/proc/meminfo` and the like open and read them again
+at offset 0; Linux regenerates the content each time. The earlier design
+produced read-only generated files once at open into a real file, which
+would freeze such monitors on their first sample. Found in this review
+(not in the outside one). *Rejected:* a copy at open - stale; regenerating
+into the real file on every `lseek` - lseek and pread are descriptor
+syscalls anyway, so the virtual descriptor is the simpler, exact form.
+
+**C24. inotify and fanotify on `generated` and `external` files are served
+by their owners [4.9].** The kernel sees no change there, so watches would
+never fire; systemd watches `cgroup.events` this way. Not covered by the
+outside review; found while checking which kernel services a virtual file
+bypasses (also: copy calls between a virtual and a real descriptor, and
+`ioctl` on a virtual descriptor, both answered by the engine).
 
 **C11. Time offset through a runtime vDSO, only when the offset is not
 zero [3.4].** The vDSO reads the clock without a syscall, so trapping alone
 cannot shift time. *Rejected:* hiding the vDSO always - every clock read
 would become a trap.
 
-**C12. Network: the first namespace shares the app's network; nested
-namespaces are emulated at socket level; a userspace TCP/IP stack only for
-packet-level interfaces [3.5].** Sharing is fast and what most programs
-need; socket-level emulation is far simpler than packets. *Rejected:*
-Android `VpnService` for a full own stack - only one VPN per device
-(conflicts with the user's VPN) and slows all traffic; refusing nested
-namespaces - A2.
+**C12. Network: the first namespace shares the app's network; every nested
+namespace is owned by one network helper with a userspace TCP/IP stack
+[3.5].** Sharing is fast and what most programs need. The earlier design
+had two network engines for nested namespaces (socket-level emulation in
+the runtime, plus a helper for packet-level interfaces); routing, NAT,
+bridges and connection tracking are state many processes change, so they
+need one owner, as filesystems do (C20). Found in an outside review. The
+review suggested that loopback-only namespaces could use plain local
+sockets; they cannot, because their ports must not collide with the first
+namespace's, so the helper serves them too. Nested sockets are virtual
+descriptors whose placeholders are connected to the helper, so readiness
+and blocking are the kernel's own. *Rejected:* Android `VpnService` for a
+full own stack - only one VPN per device (conflicts with the user's VPN)
+and slows all traffic; refusing nested namespaces - A2; socket emulation
+inside each process - no single owner.
 
 **C13. Open ports are reachable from other apps through localhost; Ayana
 shows them [3.5].** Same as any Android app. *Rejected:* hiding them -
@@ -383,8 +462,35 @@ would require emulating the default namespace's sockets, slowing everything.
 denied, datagram ICMP is allowed, and ping needs nothing more.
 
 **C15. systemd runs unmodified as an optional pid 1 on the emulated
-interfaces [5a].** A4 and A2. *Rejected:* a compatible `systemctl` first -
-would be thrown away; leaving systemd out.
+interfaces [5a].** A4 and A2. It also needs `/dev/kmsg`, `/dev/console`
+and a device-event netlink socket, or it waits for devices that never
+appear (found in an outside review). A pid 1 is made a real child
+subreaper, so the kernel itself hands it the orphans of its namespace
+(verified on a host, device probe L); that requires the namespace in one
+real process tree, hence one engine for such a container (E3). *Rejected:*
+a compatible `systemctl` first - would be thrown away; leaving systemd
+out; emulating reparenting across engines - possible, but more code for
+nothing: on Linux the death of pid 1 ends the container anyway, so
+separate engines would not protect its sessions.
+
+**C21. The "dumpable" flag is virtual [3.2].** ssh-agent, gpg-agent,
+sudo, dbus and browsers clear it at start; in the real kernel that stops
+other processes of the app from tracing or reading them, which would
+silently disable death cleanup, snapshots and debuggers for exactly those
+programs. Found in an outside review; device probe L checks the effect.
+*Rejected:* passing it through - breaks D1, E4 and F2 for security-minded
+programs.
+
+**C22. Program memory is accessed only through two guarded copy functions;
+a fault in them answers EFAULT [5].** Linux answers a bad pointer in a
+syscall argument with EFAULT, and configure scripts and test suites rely
+on it; the engine reading such a pointer directly would crash the program.
+The kernel's own `copy_from_user`/`copy_to_user` technique: the runtime
+keeps real SIGSEGV and SIGBUS handlers and turns a fault inside the copy
+functions into EFAULT, before any lock is taken. Found in an outside
+review. *Rejected:* checking every pointer with a syscall before use - a
+cost on every call and still racy against another thread unmapping the
+memory.
 
 **C16. binfmt_misc as an exec rules table [11].** Lets x86 programs run
 through qemu-user/box64/wine the Linux way. *Rejected:* refusing foreign
@@ -540,21 +646,39 @@ write-protect - not offered on the device; write-protecting pages
 (mprotect + SIGSEGV) - visible in `maps`, breaks programs that use SIGSEGV
 themselves (JVMs, JITs), ~8 us per first write.
 
-**E7. The disk is never rolled back; a process resumes only if none of
-the files it wrote changed, with one exact exception for append-only files
-[9].** On Linux a process never forgets its own writes; a restored process
-whose files moved on would (a database is the dangerous case). Opens are
-trapped, so the set of files each process writes is known exactly. Changes
-made by other processes are allowed (on Linux the world can change at any
-time). Append-mode files written only by processes that all resume are
-truncated back to their snapshot size: that undoes exactly what will be
-redone, so loggers and shell history do not force restarts. Everything else
-restarts as after a crash. *Rejected:* the first version (restart on any
-change of an open file) - every daemon with a log file would restart; a
-"time machine" rolling the container's disk back with the memory - files
-already open keep writing past any redirection, so the snapshot would have
-to copy them whole (no copy-on-write files for apps on Android), and the
-user's saved work could vanish; classifying files by guesswork - not exact.
+**E7. The disk is never rolled back; a process resumes only if it changed
+nothing on disk after the snapshot and none of the files it held for
+writing changed, with one exact exception for append-only files [9].** On
+Linux a process never forgets what it did; a restored process whose own
+changes are on disk would (a database is the dangerous case). Two records:
+ctime and size of files open for writing or mapped shared and writable at
+the snapshot, and one bit per process set by the first disk-changing path
+operation after it (opens for writing, create, remove, rename, link,
+modes, owners, times), all of which are engine syscalls. Changes made by
+other processes are allowed (on Linux the world can change at any time).
+Append-mode files open at the snapshot and written only by processes that
+all resume are truncated back to their snapshot size. Everything else
+restarts as after a crash; an unnecessary restart is allowed, an unsafe
+resume never.
+History: the first version restarted on any change of an open file (every
+daemon with a log file would restart); the second listed every file opened
+for writing after the snapshot, which an outside review showed missed
+removals, renames and directories, and writes through shared mappings
+whose descriptor was already closed (LMDB, SQLite), and needed growing
+lists; the review proposed the single bit.
+*Rejected:* a "time machine" rolling the container's disk back with the
+memory - files already open keep writing past any redirection, so the
+snapshot would have to copy them whole (no copy-on-write files for apps on
+Android), and the user's saved work could vanish; classifying files by
+guesswork - not exact; per-process lists of files - growing state, and
+they still missed non-open changes.
+
+**E12. Restore order, and what is restarted instead of resumed [9].**
+Helpers first (network helper, owners of external mounts), then container
+processes with their virtual descriptors re-opened through the owners.
+Processes holding a connection to the display, audio or the GPU device are
+restarted: GPU state lives in the phone's kernel, and the display and
+audio servers restart with the app. Found in an outside review.
 
 **E10. Automatic wake lock while the container works [9].** Android lets
 the CPU sleep with the screen off even with a foreground service, which
@@ -631,8 +755,8 @@ the bridge that the runtime can do natively.
 
 **G2. Runtime shell in C; engine written in C first, behind a C ABI so it
 can be rewritten in Reca later [2.1, 5].** Decided by the author: C first.
-The engine runs in the most hostile environment (signal handlers, no heap,
-raw registers, shared memory under SIGKILL); debugging it together with a
+The engine runs in the most hostile environment (signal handlers, raw
+registers, faulting user pointers, shared memory under SIGKILL); debugging it together with a
 young compiler would make every failure ambiguous. The conformance tests
 against real Linux then make the rewrite in Reca safe. The shell must be
 tiny and run before anything else, so it stays C in any case.
@@ -643,8 +767,15 @@ APK stays small and any image works. The test app bundles a rootfs only for
 testing.
 
 **G4. Android 12+ with kernel 5.10+ [7].** `openat2`, seccomp tags and
-`clone3` semantics are required. *Rejected:* fallback code for old kernels
-- a second implementation of the core.
+`clone3` semantics are required. What matters to the core is the kernel,
+not the Android version: the reference device runs Android 17 on kernel
+5.15, and phones keep the kernel they shipped with across Android updates.
+The author asked whether to target only the newest Android and leave older
+versions to the community; that would gain nothing in the core and leave
+most phones (and potential contributors) unable to run Ayana at all; the
+Android-version differences live in a few lines of the bridge.
+*Rejected:* fallback code for old kernels - a second implementation of the
+core; Android 17 only - no architectural gain.
 
 **G5. Platform census on first start and when the build fingerprint
 changes [7].** The blocked-syscall list, address layout and GPU path differ
