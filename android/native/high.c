@@ -1,7 +1,7 @@
 /*
  * Freestanding program linked at a fixed high address (the runtime's
  * proposed home in a 64-bit process). It carries the runtime's whole
- * reserved window (2 GB) as zero-initialised data, so the kernel maps the
+ * reserved window (1 GB) as zero-initialised data, so the kernel maps the
  * window at exec, before the vDSO or anything else can land in it. It
  * touches the first and last page of the window, checks in
  * /proc/self/maps that no other mapping lies inside it, prints one line
