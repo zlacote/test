@@ -220,11 +220,17 @@ the container itself.
 ### 3.1 Mount namespace
 One table of `virtual prefix -> backend` per mount namespace. Four kinds
 of backend:
-- `dir`: a directory in app storage, resolved **inside** it by the kernel
-  (`openat2(RESOLVE_IN_ROOT)`), with virtual metadata in xattrs (3.2). The
-  image's root filesystem is one; so are tmpfs mounts, `/dev/shm` and
-  POSIX message queues (the kernel objects they stand for are emulated over
-  their files). Absolute symlinks stay exactly as the image has them.
+- `dir`: a directory in app storage, resolved inside it by the kernel,
+  with virtual metadata in xattrs (3.2). The image's root filesystem is
+  one; so are tmpfs mounts, `/dev/shm` and POSIX message queues (the
+  kernel objects they stand for are emulated over their files). Absolute
+  symlinks stay exactly as the image has them. Only the namespace's root
+  is resolved with `RESOLVE_IN_ROOT`, which reads an absolute symlink from
+  that directory; any other `dir` mount is resolved with
+  `RESOLVE_BENEATH`, because an absolute symlink in `/tmp`
+  (`/tmp/sh -> /usr/bin/sh`) means the container's `/usr`, not
+  `/tmp/usr`: the kernel answers EXDEV for it and for `..` above the
+  mount, and the engine continues from the virtual path (4.6, case 3).
 - `passthrough`: a real Android path (`/proc` parts that are allowed, `/dev`
   nodes, `/storage`, `/system`, `/apex`, `/vendor`), with per-row behaviour
   flags (below for shared storage).
@@ -443,8 +449,13 @@ time and are shared through the shared state file.
   connection are inside the container: `bind`, `connect`, `sendto` and
   `sendmsg` to a remapped local address go to the real port, and
   `getsockname`, `getpeername`, `accept` and `recvfrom` report the
-  virtual one (all of these are engine syscalls, 4.9). Only other apps
-  and other devices see the real port.
+  virtual one (all of these are engine syscalls, 4.9). A destination is
+  matched the way the kernel delivers: an entry bound to the wildcard
+  address (`0.0.0.0`, or `::` without `IPV6_V6ONLY`, which also takes
+  IPv4) matches every local address of the container (loopback, the
+  phone's own addresses), and an entry bound to a specific address takes
+  precedence for that address, as the kernel's lookup does. Only other
+  apps and other devices see the real port.
 - **DNS goes through Android's own resolver.** `/etc/resolv.conf` names a
   DNS proxy on a loopback address that no Linux software claims
   (127.0.0.35; not 127.0.0.53, which systemd-resolved takes if the user
@@ -758,6 +769,17 @@ token never appears in them (4.5).
   once: the child marks the other threads' slots free, discards any draft
   and resets the runtime's process-internal locks. Nothing waits before
   fork.
+- **What others read about a process lives at a fixed place in its
+  window.** Records that change rarely and that other processes act on
+  (credentials, process group and session, names) are shared state,
+  changed through the keeper. Records that change often (the virtual
+  signal mask and pending signals, the program's limits, the names of
+  hard-linked open files, its stub blocks) stay in the process's own
+  runtime memory, where updating them costs nothing; they sit at a fixed
+  offset of its window under a sequence counter, and whoever needs them
+  (the keeper generating `/proc/<pid>/status` or `maps`, an engine
+  checking a signal) reads them with `process_vm_readv` without stopping
+  the process, retrying while the counter shows a change in progress.
 - **Reserved descriptors**: the runtime's descriptors (root directory,
   shared state, token, the threads' connections) sit at the top of the
   descriptor range; `close_range`, `closefrom`-style loops, `dup2` onto
@@ -981,7 +1003,12 @@ runtime's entry points, at offsets that never change between app
 versions. Stubs read only from there, so a cache file written by one
 version of Ayana serves the next one; the cache files carry a format
 number, and a file with another number is regenerated from its list of
-learned sites (the sites themselves stay learned).
+learned sites (the sites themselves stay learned). Because the table's
+address is one word, it also serves as a doorbell: the keeper can ask a
+process to do something in its own context (page memory out, 9) without
+stopping it, by writing that word (`process_vm_writev`) to a table whose
+entries first do the work and then set the word back; the next syscall
+of any of its threads does it.
 
 **Where stubs live.** A branch stores a distance, not an address, so for
 one cache file to serve every process the distance from each site to its
@@ -1013,6 +1040,25 @@ fixed mapping over a block first returns the sites that use the block to
 their original code (the page swap above, in reverse) and lets the
 mapping take the range, after which those sites trap. The program gets
 exactly what Linux would give it; only the speed of those sites changes.
+Another thread may be inside the block at that moment, so the range is
+handed over only when no thread can still execute there:
+- after the sites are returned to their original code, no thread can
+  enter the block any more;
+- a thread that is in the runtime (in the engine, or in the kernel
+  through the gate) would come back to the block's last three
+  instructions (restore the three registers, branch back to the site). A
+  thread returning to a retired block instead resumes through
+  `rt_sigreturn` with a frame the runtime builds: the only way to set
+  every register and the address at once without passing through the
+  block;
+- a thread that is executing the block's few instructions itself was
+  preempted there or is about to leave. The engine reads each thread's
+  state without stopping it (`/proc/self/task/<tid>/syscall` gives a
+  thread that is not running its user address; device probe R) and
+  waits until every thread has been seen outside the block once; it
+  cannot come back. Then the mapping is made.
+Nothing is stopped or interrupted, so no thread's sleeping syscall is
+disturbed; the program's mapping call only takes a little longer, once.
 
 **The stub contract.** A syscall may change no register except x0, and
 the runtime is billions of bytes away, beyond a branch's reach (128 MB),
@@ -1096,26 +1142,35 @@ syscall instructions in code (libc 411 sites, ld.so 52, static `ldconfig`
 ### 4.9 Virtual descriptors
 A **virtual descriptor** is a descriptor whose reads, writes and other
 operations Ayana must perform because the kernel cannot:
-- a generated file whose content changes (`/proc` and `/sys` views,
-  `cgroup` files, `/proc/sys` settings) or which can be written. On Linux
-  such a file is produced anew whenever it is read from the start: `top`
-  and `ps` keep `/proc/stat` and `/proc/meminfo` open and read them again
-  at offset 0 every second. A copy made at open would go stale. The engine
-  produces the content on each read from the start, as the kernel's
-  `seq_file` does; directories of these backends (`/proc` listings) are
-  virtual descriptors too;
+- a generated file whose content changes while the container runs
+  (`/proc/<pid>/*`, `/proc/stat`, `/proc/uptime`, cgroup files,
+  `/proc/sys` settings) or which can be written. On Linux such a file is
+  produced anew whenever it is read from the start: `top` and `ps` keep
+  `/proc/stat` open and read it again at offset 0 every second. A copy
+  made at open would go stale. The keeper produces the content on the
+  first read and on each read from the start, as the kernel's `seq_file`
+  does; directories of these backends (`/proc` listings) are virtual
+  descriptors too;
 - a file that exists only inside an external owner (a file in an ext4 or
   squashfs image, a file of a FUSE server in the container);
 - a socket of a nested network namespace (3.5);
-- a socket with a receive or send timeout (`SO_RCVTIMEO`/`SO_SNDTIMEO`):
-  the kernel would restart the timeout after a snapshot freeze or return
-  EINTR (verified on the device), so the engine keeps the timeout and
-  performs the blocking call itself with the remaining time;
+- a socket with a receive or send timeout (`SO_RCVTIMEO`/`SO_SNDTIMEO`),
+  only in a process that Ayana may stop where Linux would not (9): the
+  kernel would restart the timeout after such a stop or return EINTR
+  (verified on the device), so the engine keeps the timeout and performs
+  the blocking call itself with the remaining time;
 - a `signalfd` in a process whose signals carry translated process
   numbers (3.3), so that what it reads is translated.
-Generated files with fixed content (`/etc/resolv.conf`, `/etc/localtime`)
-are not virtual: they are real files rewritten by the keeper when their
-content changes (4.6). Files of an overlay or of a
+Generated files whose content changes only on events are not virtual
+either: they are real files, written by the keeper when the container
+starts and again when the event happens, and opened directly at the
+kernel's speed. That covers `/etc/resolv.conf` and `/etc/localtime`
+(4.6) and the generated files that most programs read when they start:
+`/proc/cpuinfo`, `/proc/version`, `/proc/filesystems`,
+`/sys/devices/system/cpu/online` and its neighbours (glibc reads it to
+count processors), the read-only `/proc/sys/kernel` values. Files that
+Android lets apps read and that show what Linux would show
+(`/proc/meminfo`) are passthrough rows. Files of an overlay or of a
 storage-framework folder are not virtual either: their owner hands over a
 real descriptor (3.1).
 
@@ -1123,50 +1178,61 @@ real descriptor (3.1).
 virtual descriptor, the number it returns is held in the kernel by a
 placeholder, so the kernel never gives that number to another file and a
 program's `dup2(5, 1)` or fork copies it like any descriptor:
-- for a descriptor with an owner process (an external file, a nested
-  network socket), the placeholder is one end of a socket connected to the
-  owner. The kernel counts its copies across fork, dup, descriptor passing
-  and death; when the last copy is gone, whatever the cause, SIGKILL
-  included, the owner reads end-of-file and releases the object (as FUSE's
-  release on last close; verified on the device). The placeholder carries
-  only this lifetime and readiness; requests and replies travel over the
-  calling thread's own connection to the owner (3.1), naming the open
-  file, whose offset the owner keeps, so a forked child and its parent
-  share the offset as Linux's open file description does. Readiness is
-  native: for a socket or a FUSE file that supports polling, the owner
-  makes its end readable when data or a connection is waiting, so `poll`,
-  `select` and `epoll` on the descriptor work in the kernel,
-  edge-triggered and nested `epoll` included; for a regular file the
+- **every placeholder is one end of a socket connected to the
+  descriptor's owner**: the owner process of an external file or a nested
+  network socket, and the keeper for a generated file (it writes the
+  state these files show, 4.5). One kind of placeholder for everything.
+  The kernel counts its copies across fork, dup, descriptor passing,
+  `pidfd_getfd` and death; when the last copy is gone, whatever the cause,
+  SIGKILL included, the owner reads end-of-file and releases the object
+  (as FUSE's release on last close; verified on the device). A stray raw
+  read or write cannot reach it: the dispatch entries of a process with
+  virtual descriptors lead to the engine (below);
+- **the placeholder carries only lifetime and readiness**; requests and
+  replies travel over the calling thread's own connection to the owner
+  (3.1), naming the open file, whose offset the owner keeps, so every
+  process holding the description shares the offset, as Linux's open
+  file description does. A read of a generated file costs one round trip
+  (~16 us on the device) for the first read and for each read from the
+  start; the reply carries the whole content, which later reads in the
+  same pass take locally. Giving the whole content at once is one of the
+  results Linux itself can give (as for a read with a large enough
+  buffer);
+- **a process knows a virtual descriptor it receives by the socket's
+  cookie**, a 64-bit number the kernel gives each socket and never reuses
+  (`SO_COOKIE`; device probe R checks that a copy shows the same cookie).
+  The shared state maps placeholder cookies to owner and open file, so a
+  descriptor arriving by `SCM_RIGHTS`, `pidfd_getfd` or exec inheritance
+  is recognised with one `getsockopt` and one lookup, with no table passed
+  alongside and nothing done by the process that gave it;
+- **readiness is native.** For a socket or a FUSE file that supports
+  polling, the owner makes its end readable when data or a connection is
+  waiting, so `poll`, `select` and `epoll` work in the kernel,
+  edge-triggered and nested `epoll` included. For a regular file the
   owner keeps its end permanently ready, because Linux reports a regular
   file ready for reading and writing at once, and `epoll_ctl` on it
-  returns EPERM as Linux does (`epoll_ctl` is an engine syscall);
-- for a descriptor served by the runtime itself (a generated file or
-  directory) and private to one process, the placeholder is an `O_PATH`
-  descriptor, on which any stray read or write would fail with EBADF
-  rather than silently succeed (verified on the device). The kernel's
-  `poll` reports it as invalid (POLLNVAL, verified), where Linux reports
-  such a file ready, so `poll`, `ppoll`, `select` and `pselect` of a
-  process with virtual descriptors go to the engine, which answers for
-  the virtual ones and passes the rest to the kernel;
-- a generated description that another process can reach, or that a
-  program polls for changes, is served by the keeper instead, through a
-  socket placeholder like an owner's. Linux lets programs wait for
-  changes of some generated files (every `/sys` and cgroup file, which
-  report a change as POLLPRI and POLLERR; `/proc/<pid>/mounts` and
-  `mountinfo`; `/proc/sys` settings), and systemd waits on `mountinfo` and
-  `cgroup.events` this way. The keeper writes the state these files show
-  (4.5), so it knows when they change and makes the placeholder readable
-  then; the engine, which performs `epoll_wait`, `poll` and `select` for
-  such a process anyway, reports readiness with the bits Linux would set,
-  and a read from the start (which the engine performs) consumes it. A
-  private description becomes keeper-served, under the same number
-  (`dup3` over it), at the moment it would be shared or watched: before a
-  fork, a `vfork` or a `clone` without `CLONE_FILES` completes, before it
-  is sent with `SCM_RIGHTS`, and at its first registration in `poll`,
-  `select` or `epoll`. When another process takes it with `pidfd_getfd`,
-  the keeper first stops the holder and has its runtime make the change
-  (as it stops processes for snapshots, 9). The offset and the content
-  being read are then the keeper's, shared like Linux's;
+  returns EPERM as Linux does (`epoll_ctl` is an engine syscall). For the
+  generated files that Linux lets programs wait on (every `/sys` and
+  cgroup file, which report a change as POLLPRI and POLLERR;
+  `/proc/<pid>/mounts` and `mountinfo`; `/proc/sys` settings; systemd
+  waits on `mountinfo` and `cgroup.events`), the keeper makes the
+  placeholder readable when what the file shows changes, and a read from
+  the start consumes it. The kernel reports such a placeholder as
+  readable, Linux as POLLPRI and POLLERR, so in a process with virtual
+  descriptors `poll`, `ppoll`, `select`, `pselect` and `epoll_wait` go
+  through the engine, which reports the bits Linux would set (an epoll
+  set registers the placeholder for reading in the kernel; nested epoll
+  sees "readable" in both);
+- **the keeper's own placeholders survive the keeper.** It keeps its ends
+  of all of them in a descriptor store: a socket whose queue holds the
+  descriptors (250 per message) and which every engine also holds, so the
+  queue outlives the keeper; the open files they stand for are records in
+  the shared state. Whoever takes the keeper role (2.2) takes them out of
+  the store and serves on; a program sees nothing. systemd keeps
+  descriptors of services across restarts the same way (its file
+  descriptor store). An external owner that dies is different: Linux
+  shows the death of a FUSE server as errors (ENOTCONN), and so does
+  Ayana (10);
 - a socket with a timeout and a `signalfd` stay real kernel objects; only
   their timed calls and their reads pass through the engine.
 
@@ -1207,7 +1273,15 @@ Rules:
   (`recvmsg` with `SCM_RIGHTS`, `pidfd_getfd`, `accept` on a nested
   socket) are engine syscalls, so a virtual descriptor arriving in a
   process without virtual descriptors switches its entries first.
-- A descriptor that survives `execve` is listed in the token (4.5), so
+- **Opening `/proc/<pid>/fd/N` (and `/dev/fd/N`, `/dev/stdin`) reopens
+  the object behind the descriptor**, as Linux does, never a file found
+  by the text of its name: bash's `<(command)` hands a program
+  `/dev/fd/63`, a pipe, and a deleted file has no name at all. For a real
+  descriptor the engine opens the real `/proc/<real pid>/fd/N`, which the
+  kernel reopens (a pipe and a deleted file: device probe R); for a
+  virtual one the owner opens a new description of the same object.
+- A virtual descriptor that survives `execve` is listed in the token
+  (4.5) by number and cookie, so
   `echo 100M > memory.max` (bash moves the cgroup file to descriptor 1 and
   starts `echo`) writes through the engine in the new program. A program
   that inherits none starts with the fast entries.
@@ -1381,9 +1455,17 @@ What a distribution needs beyond the image, as data:
   Mesa's Adreno Vulkan driver uses; DRI nodes are denied. Both drivers are
   supplied by Ayana, not by the distribution (the distribution's own Mesa
   stays untouched, A1): their manifests sit in `/etc/vulkan/icd.d`, which
-  the Vulkan loader reads before the distribution's directory, and their
-  libraries come through a fixed mount row from the app's native library
-  directory. No environment variable selects them (`VK_DRIVER_FILES` would
+  the Vulkan loader reads before the distribution's directory. A driver is
+  loaded by the container's own loader, so it must be built for the
+  image's C library (glibc for Debian, musl for Alpine; a library built
+  for Android's own C library cannot be loaded there). The forwarding
+  driver is small and ships in the app, one build per C library. Mesa's
+  Adreno driver is large and useful only on Adreno phones, so it is
+  downloaded on first use, built for the image's C library, into the
+  app's files and mapped from there (mapping a file written whole and
+  then left unmodified as executable is allowed, device probe 3; Ayana's
+  code cache relies on the same). Both reach the container through a
+  fixed mount row. No environment variable selects them (`VK_DRIVER_FILES` would
   hide drivers the user installs, such as lavapipe). How the native
   driver's frames reach the screen (imported into an Android buffer, or
   copied once per frame) was measured by device probe N: a display
@@ -1412,6 +1494,14 @@ What a distribution needs beyond the image, as data:
   snapshot can be taken at that moment: the periodic snapshot is what
   survives, and sessions are restored after the update (9). Onboarding
   mentions that auto-update can be turned off for Ayana.
+- **Session restore** works on every device, with or without snapshots
+  (9): after the app was killed or updated, Ayana reopens the terminals
+  with their scrollback and working directories, starts each container's
+  init again (systemd brings its services back up, as after a reboot of
+  a Linux machine) and reruns what the user marked to start with the
+  container. What lived only in memory is lost there, as on a Linux
+  machine that lost power; tools built for that keep their own journals
+  (vim's swap files, dpkg's journal, build caches).
 - Foreground service type: `specialUse` (a terminal running user programs
   fits no other type; it has no daily time limit, unlike `dataSync`).
   Android 13+ asks for the notification permission; onboarding asks for it.
@@ -1458,6 +1548,25 @@ Like a saved game: Ayana periodically writes the state of every running
 container process to disk and, after Android has killed the app, loads the
 last save.
 
+**Snapshots are a separable layer.** Nothing else in Ayana depends on
+them: a container works the same with them off, and a container with
+them off pays nothing for them. They are switched per container, and they
+exist only on devices where the platform census finds what restore needs
+(pointer authentication switched off, below); elsewhere, and with them
+off, Ayana restores the session instead (7): terminals and their history,
+working directories, services started again. What the layer switches on
+in a container that uses it is named where it applies: waits performed by
+the engine (below), sockets with timeouts as virtual descriptors (4.9),
+the record of disk changes (below).
+
+**Linux stops a process only where Linux would.** Ayana stops processes
+for its own reasons in two places: snapshots, and the cgroup freeze and
+`cpu.max` it emulates (3.4). Only processes subject to one of them get
+the engine-performed waits described below (their dispatch entries are
+switched, 4.8); every other process waits in the kernel directly. A
+debugger's stops need nothing: Linux shows the same effects under a real
+debugger.
+
 - **Freezing**: the keeper stops every thread of the container's processes
   with `PTRACE_INTERRUPT` (after `PTRACE_SEIZE` for processes it does not
   already trace, 3.6), reads registers and memory from outside (`process_vm_readv`,
@@ -1474,8 +1583,8 @@ last save.
   verified on the device). Some do not: `epoll_wait` returns EINTR, and
   `poll` and `select` extend their timeouts by the length of the stop
   (device; on the host `poll` was exact, so this also differs by kernel;
-  Linux documents the same for stop signals). Therefore
-  **blocking waits are carried out by the engine**: `epoll_wait`/`pwait`,
+  Linux documents the same for stop signals). Therefore, in processes
+  that Ayana may stop, **blocking waits are carried out by the engine**: `epoll_wait`/`pwait`,
   `select`/`pselect`, `ppoll`, `poll` with a non-zero timeout, `nanosleep`,
   `clock_nanosleep`, futex waits, `sigtimedwait`. The engine knows their
   original arguments and deadline; when its own stop interrupted one, it
@@ -1542,8 +1651,18 @@ last save.
   (`MADV_PAGEOUT`) inside a stopped thread of it through ptrace and the
   runtime's gate, so memory use returns to where Android had put it.
   Asking the kernel directly (`process_madvise` from the keeper) is
-  refused to apps (device probe P: EPERM); device probe Q checks the two
-  ways used instead.
+  refused to apps (device probe P: EPERM). Reading from outside brings
+  pages back (device probe Q: 16 MB in 24 ms). The page-out is asked of
+  the process itself without stopping it: the keeper writes one word, the
+  address of the process's dispatch table in its header page (4.8), so
+  that its next syscall first runs the page-out and then sets the word
+  back (writing a word into another process: device probe R). Running
+  the call inside a stopped thread through ptrace (device probe Q showed
+  it possible) is not used: a thread stopped inside a sleeping syscall
+  has a restart pending, which replaced registers would disturb. When
+  memory is short the keeper does not bring pages back before the freeze
+  at all; it reads them during the freeze and has them paged out right
+  after.
 - **Storage**: zero pages are not written; other pages are compressed with
   a fast compressor. The last complete snapshot plus one in progress; the
   switch is atomic, so a kill during writing leaves the previous one
@@ -1589,15 +1708,19 @@ last save.
     the process that checks it in another (device probe P). The kernel
     lets no app read or set another process's keys (the ptrace interface
     for that exists only in kernels built for checkpointing: EINVAL on
-    the device). So the keys are never used in the container: the
-    runtime switches them off at every exec before the program starts
-    (`PR_PAC_SET_ENABLED_KEYS`; the kernel switches them on again at each
-    exec), and the signing instructions then leave addresses unchanged
-    (device probe Q checks it). The container's CPU accordingly has no
+    the device). So in a container with snapshots the keys are never
+    used: the runtime switches them off at every exec before the program
+    starts (`PR_PAC_SET_ENABLED_KEYS`; the kernel switches them on again at
+    each exec), and the signing instructions then leave addresses
+    unchanged. Device probe R checks this; probe Q's first answer
+    ("refused") came from a bug in the probe, whose signing step never
+    ran. Where the kernel refuses, snapshots are not offered on that
+    device. The container's CPU accordingly has no
     pointer authentication: the capability bits in the auxiliary vector,
     `/proc/cpuinfo` and the `PR_PAC_*` requests say so, as on any arm64 CPU
     without it, where Debian's code runs the same way. The one place the
-    real CPU shows through is listed in 10.
+    real CPU shows through is listed in 10. Containers without snapshots
+    keep the keys, as on Linux.
   - **The vDSO's address.** glibc keeps the addresses of the vDSO's
     functions, and a thread may be frozen inside the vDSO, so the
     restored process needs the vDSO where the old one had it. The new
@@ -1739,7 +1862,7 @@ the container's control or has no emulation that would be correct.
 | `io_uring_*` (killed) | ENOSYS: libraries fall back to ordinary I/O |
 | `futex_waitv` (killed) | emulated over ordinary futexes |
 | memory policy (`mbind` family), `kcmp`, fanotify, keyrings, `memfd_secret` (killed) | emulated where a program can observe a difference (keyrings, kcmp, fanotify over inotify); neutral success for pure placement hints (mbind) |
-| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented as a regular file with the right link count in every operation (stat, lstat, readlink, readdir `d_type`, opens with `O_NOFOLLOW`, `RESOLVE_NO_SYMLINKS`, `AT_SYMLINK_NOFOLLOW` calls); the store is hidden from listings. The first link turns a file into a store entry in one atomic step: a symlink to itself is prepared at the store name and the two names are exchanged (`renameat2` `RENAME_EXCHANGE`; verified on the device), so the file never disappears. The link count lives on the store entry; a kill between steps can only leave it too high, and the start-of-container check recounts store links (one pass over symlinks into `/.ayana`) and removes orphans before any program runs |
+| Hard links (EACCES in app storage) | content stored once in the hidden store (`/.ayana`); every name is a symlink to it, presented as a regular file with the right link count in every operation (stat, lstat, readlink, readdir `d_type`, opens with `O_NOFOLLOW`, `RESOLVE_NO_SYMLINKS`, `AT_SYMLINK_NOFOLLOW` calls); the store is hidden from listings. The first link turns a file into a store entry in one atomic step: a symlink to itself is prepared at the store name and the two names are exchanged (`renameat2` `RENAME_EXCHANGE`; verified on the device), so the file never disappears. The link count lives on the store entry; a kill between steps can only leave it too high, and the start-of-container check recounts store links (one pass over symlinks into `/.ayana`) and removes orphans before any program runs. Link counts and store removals are changed only by the keeper, on request, so two processes linking and unlinking the same file at once (pnpm, cargo, git) cannot lose an update. Every store link's target begins with the container's store prefix, which carries a random per-container token; the engine recognises a store link by that prefix wherever it meets one and opens the entry through its descriptor of the container's store, so names keep working inside a chroot (debootstrap, podman), where the kernel would read the absolute target inside the chroot. `O_TMPFILE` (an unnamed file that `linkat` may give a name later; git, dpkg and systemd use it) is a hidden file in the store from the start: `linkat` names it like any store entry, and if no name is ever given it is removed when its last holder is gone (the keeper learns of holders' exits; the start-of-container check removes leftovers) |
 | Syscalls the platform kills (SIGSYS) | per the syscall table: emulated, or ENOSYS where every program has a fallback |
 | `clone3` | ENOSYS (4.5) |
 | `/proc` entries denied | `generated` backend (8) |
