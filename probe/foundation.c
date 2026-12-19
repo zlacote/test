@@ -39,6 +39,10 @@
  *      kind the display takes without a copy) can be given to the GPU
  *      kernel driver that Mesa's Adreno driver uses (/dev/kgsl-3d0), so
  *      frames rendered by Mesa could reach the screen without a copy.
+ *   O. sixth round: which binds the platform refuses (protocol, address,
+ *      port), reading memory that Android has swapped out (snapshot cost),
+ *      what the page map tells about swapped pages, branch protection
+ *      (BTI) on executable mappings.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -1696,6 +1700,86 @@ static int n_ahb_kgsl(void) {
 }
 #endif
 
+/* ---------------- O. sixth round ---------------- */
+static int o_bind_matrix(void) {
+  const char *addrs[] = {"0.0.0.0", "127.0.0.1", "127.0.0.35"};
+  int ports[] = {22, 53, 80, 5353};
+  for (int t = 0; t < 2; t++) {
+    printf("    %s:", t ? "tcp" : "udp");
+    for (int a = 0; a < 3; a++)
+      for (int q = 0; q < 4; q++) {
+        int fd = socket(AF_INET, t ? SOCK_STREAM : SOCK_DGRAM, 0);
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        struct sockaddr_in sa = {.sin_family = AF_INET, .sin_port = htons(ports[q])};
+        inet_pton(AF_INET, addrs[a], &sa.sin_addr);
+        int e = bind(fd, (struct sockaddr *)&sa, sizeof sa) ? errno : 0;
+        printf(" %s:%d=%s", addrs[a], ports[q], e ? (e == EACCES ? "EACCES" : e == EADDRINUSE ? "INUSE" : strerror(e)) : "ok");
+        close(fd);
+      }
+    printf("\n");
+  }
+  return 0;
+}
+#ifndef MADV_PAGEOUT
+#define MADV_PAGEOUT 21
+#endif
+static int o_swapped(void) {
+  size_t len = 128UL << 20;
+  uint64_t *m = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (m == MAP_FAILED) return errno;
+  uint64_t x = 88172645463325252ULL;
+  for (size_t i = 0; i < len / 8; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; m[i] = x; }
+  long t = now_ns();
+  uint64_t h = 0;
+  for (size_t i = 0; i < len / 8; i++) h = h * 31 + m[i];
+  long resident = now_ns() - t;
+  int e = madvise(m, len, MADV_PAGEOUT) ? errno : 0;
+  usleep(300000);
+  /* page map: bit 63 present, bit 62 swapped */
+  int pm = open("/proc/self/pagemap", O_RDONLY);
+  size_t pages = len / 4096, sw = 0, pr = 0, nonzero_entry = 0;
+  for (size_t i = 0; pm >= 0 && i < pages; i += 64) {
+    uint64_t ent;
+    if (pread(pm, &ent, 8, (off_t)(((uintptr_t)m / 4096 + i) * 8)) != 8) break;
+    if (ent >> 63 & 1) pr++;
+    if (ent >> 62 & 1) { sw++; if (ent & ((1ULL << 55) - 1)) nonzero_entry++; }
+  }
+  if (pm >= 0) close(pm);
+  t = now_ns();
+  for (size_t i = 0; i < len / 8; i++) h = h * 31 + m[i];
+  long swapped = now_ns() - t;
+  printf("    page out: %s; sampled pages present %zu, swapped %zu (of %zu), swapped entries with a visible swap location %zu\n",
+         e ? strerror(e) : "ok", pr, sw, pages / 64, nonzero_entry);
+  printf("    reading 128 MB: resident %ld ms, after page-out %ld ms (%s)\n", resident / 1000000, swapped / 1000000,
+         h ? "hashed" : "-");
+  munmap(m, len);
+  return 0;
+}
+#ifndef PROT_BTI
+#define PROT_BTI 0x10
+#endif
+static int o_bti(void) {
+  unsigned long hw2 = getauxval(AT_HWCAP2);
+  void *a = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  int e1 = mprotect(a, 4096, PROT_READ | PROT_EXEC | PROT_BTI) ? errno : 0;
+  char buf[128] = "";
+  FILE *f = fopen("/proc/self/smaps", "r");
+  char line[512];
+  int in = 0;
+  while (f && fgets(line, sizeof line, f)) {
+    unsigned long lo = strtoul(line, 0, 16);
+    if (strchr(line, '-') && line[0] != ' ' && strlen(line) > 20 && line[strlen(line) - 1] == '\n' && strstr(line, " ") && !strncmp(line + strcspn(line, " "), " ", 1))
+      in = lo == (unsigned long)a;
+    if (in && !strncmp(line, "VmFlags:", 8)) { snprintf(buf, sizeof buf, "%s", line + 8); buf[strcspn(buf, "\n")] = 0; break; }
+  }
+  if (f) fclose(f);
+  printf("    CPU branch protection (BTI): %s; executable anonymous page with BTI: %s; its flags:%s\n",
+         hw2 & (1UL << 17) ? "yes" : "no", e1 ? strerror(e1) : "ok", buf);
+  munmap(a, 4096);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -1799,5 +1883,10 @@ int main(int argc, char **argv) {
   printf("\n-- N. GPU frames --\n");
   guarded("display buffer into the GPU driver", n_ahb_kgsl);
 #endif
+
+  printf("\n-- O. sixth round --\n");
+  guarded("binds the platform refuses", o_bind_matrix);
+  guarded("reading swapped-out memory", o_swapped);
+  guarded("branch protection on code pages", o_bti);
   return 0;
 }
