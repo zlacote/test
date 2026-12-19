@@ -638,8 +638,9 @@ inside each process - no single owner.
 shows them [3.5].** Same as any Android app. *Rejected:* hiding them -
 would require emulating the default namespace's sockets, slowing everything.
 Ports below 1024: an outside review stated that Android refuses them to
-apps. The device showed a narrower truth: TCP 22 and 80 bind, UDP 53 on
-127.0.0.53 is refused (EACCES). So every refused bind is remapped: the
+apps. The device showed a different truth: every UDP port below 1024 and
+TCP port 53 are refused (EACCES) on any address, while TCP 22 and 80
+bind. So every refused bind is remapped: the
 engine binds a high port and keeps a container-wide virtual-to-real
 table, applied to both ends of local connections (bind, connect, sendto
 inward; getsockname, getpeername, accept, recvfrom outward). The DNS
@@ -962,6 +963,34 @@ the same).
 Processes holding a connection to the display, audio or the GPU device are
 restarted: GPU state lives in the phone's kernel, and the display and
 audio servers restart with the app. Found in an outside review.
+
+**E13. Swapped-out memory is brought in before the freeze and handed back
+after it [9].** Found here, from the device: Android keeps compressing
+idle memory into swap, reading swapped memory was 8 times slower than
+resident memory, and the page map hides which swap slot a page is in, so
+an unchanged swapped page cannot be recognised without reading it.
+Reading it during the freeze would stretch the pause and raise memory
+use when memory is short. The keeper prefetches with `process_madvise`
+(`MADV_WILLNEED`) while the container runs, hashes during the freeze, and
+pages back out afterwards. *Rejected:* skipping swapped pages as unchanged
+- a page can be swapped in, written and swapped out between two
+snapshots; counting major faults per process - a swap-in found in the
+swap cache is a minor fault, so the count misses some.
+
+**E14. Restore gives back the pointer-authentication keys and the vDSO
+address; it runs from the runtime's window [9].** Found here. Debian
+signs return addresses (arm64 branch protection) and the reference CPU
+authenticates them; a restored process with new random keys would crash
+on its first return through a saved frame, so restore always failing on
+such devices. The keys are read and set with ptrace (the kernel's
+checkpoint-restore interface, also used by CRIU; device probe P). glibc
+stores vDSO function addresses, so the vDSO is moved back to its old
+address, or, after a kernel update, replaced there by the runtime's
+forwarding image. The window is at the same address in every process,
+so restore code there can clear the new exec's own stack and mappings.
+*Rejected:* disabling pointer authentication for restored processes -
+already signed addresses would still carry their signature bits and
+fault.
 
 **E10. Automatic wake lock while the container works [9].** Android lets
 the CPU sleep with the screen off even with a foreground service, which

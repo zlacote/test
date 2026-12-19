@@ -432,9 +432,9 @@ time and are shared through the shared state file.
   phone through localhost, as for any Android app; Ayana shows which ports
   are open.
 - **Ports the platform refuses are remapped.** On the reference device
-  TCP ports 22 and 80 bind, but binding UDP port 53 on 127.0.0.53 fails
-  with EACCES (device probe M; probe O narrows down whether the protocol,
-  the address or the port decides). So a DNS server in the container
+  every UDP port below 1024 and TCP port 53 are refused with EACCES, on
+  any address; other TCP ports below 1024 (22, 80) and every port above
+  bind (device probe O). So a DNS server in the container
   (dnsmasq, bind9, systemd-resolved's stub on 127.0.0.53:53) would fail
   where Linux lets it run. When the kernel refuses a bind with EACCES,
   the engine binds a free high port instead and records the pair in a
@@ -1524,6 +1524,24 @@ last save.
   which happens all the time on any Linux: waits keep their deadlines (the
   engine performs them) and at most wake a few milliseconds late. The
   pause is shown to the user.
+- **Memory Android has swapped out.** Android compresses idle memory
+  into RAM-backed swap all the time (an idle engine process: 34 MB
+  swapped of 60 MB). Reading a swapped page brings it back: 128 MB took
+  136 ms on the device against 17 ms resident (probe O), so a container
+  with swapped memory would stay stopped many times longer, and the
+  snapshot would raise memory use, possibly at the very moment memory
+  runs short. The page map only says that a page is swapped, not which
+  slot holds it (device: the location is hidden from apps), so an
+  unchanged swapped page cannot be recognised without reading it. Hence:
+  before freezing, the keeper asks the kernel to bring the swapped pages
+  of the container's processes back (`process_madvise` with
+  `MADV_WILLNEED`) while they still run; during the freeze it hashes
+  them at memory speed (pages swapped out again in between are still
+  read, only slower, so nothing is ever skipped); after the snapshot it
+  hands back what it brought in (`MADV_PAGEOUT`), so memory use returns to
+  where Android had put it. Device probe P checks that one process may do
+  this to another; where it cannot, those pages are read during the
+  freeze, which is exact and only slower.
 - **Storage**: zero pages are not written; other pages are compressed with
   a fast compressor. The last complete snapshot plus one in progress; the
   switch is atomic, so a kill during writing leaves the previous one
@@ -1556,7 +1574,28 @@ last save.
   session or group, the members are created inside it, and the stand-in
   exits, leaving the group as Linux would have it after its leader's
   death. Its real number is the group's real id; the virtual id is the
-  saved one. Android does not let an app start a foreground service
+  saved one.
+- **What a new exec gives a restored process that the old one did not
+  have**, and how restore undoes it. The restore code runs from the
+  runtime's window, which lies at the same address in every process (4.5),
+  so it can clear the new process's own stack and mappings away before
+  laying the saved memory out at its old addresses.
+  - **Pointer-authentication keys.** Debian builds arm64 code with return
+    address signing (and the reference CPU has it), so every saved stack
+    holds return addresses signed with the old process's secret keys; a
+    new exec gets new random keys, and the first return through a saved
+    frame would fail. The keeper reads a process's keys with ptrace at
+    the snapshot (they are saved with its registers) and sets them in the
+    restored process before it runs (device probe P).
+  - **The vDSO's address.** glibc keeps the addresses of the vDSO's
+    functions, and a thread may be frozen inside the vDSO, so the
+    restored process needs the vDSO where the old one had it. The new
+    process's vDSO and its data page are moved there (`mremap`; device
+    probe P). If the kernel changed since the snapshot (a system update),
+    the functions may sit at other offsets, so the runtime's own vDSO
+    image (3.4) is placed there instead, with the old entry points calling
+    the new vDSO.
+  Android does not let an app start a foreground service
   from the background, so restore starts at once where Android allows it
   (the app visible, a sticky service restart) and otherwise when the user
   next opens Ayana.
@@ -1651,6 +1690,10 @@ the container's control or has no emulation that would be correct.
   the patched syscall sites (4.8); debuggers and `/proc/<pid>/mem` see the
   original.
 - Timing: trapped syscalls are slower, which a program can measure.
+- A remapped port (3.5) is seen with its real number by other apps and
+  other devices: a client that binds a privileged source port for a
+  remote server that checks it (NFS's "secure" ports, rsh) is seen
+  with a high port there.
 - Packet-level netfilter rules in the container's first network namespace
   (rate limits, packet mangling) do not apply: its sockets are the app's
   real sockets, whose packets Ayana never sees. Rules that decide
