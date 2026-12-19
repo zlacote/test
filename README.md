@@ -46,7 +46,8 @@ work. Read it first, then the two design documents.
   wants you to decide for him; he wants it explained so he can decide.
 - Talk to him in **Russian**. Everything in files (code, comments,
   documents, commit messages) is in **English**, with no Cyrillic.
-- No references to Claude or Anthropic anywhere in the project.
+- No names of the AI assistants used in the work, or of their makers,
+  anywhere in the project.
 - His design values, in his words and in practice:
   - **Absolute precision.** Behave as Linux behaves. Restarting instead of
     an unsafe resume is allowed; inexactness is not.
