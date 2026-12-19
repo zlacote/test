@@ -9,6 +9,7 @@ FOUND="$LIB/libayanafound.so"
 TRUE32="$LIB/libayanatrue32.so"
 HIGH="$LIB/libayanahigh.so"
 LAYOUT32="$LIB/libayanalayout32.so"
+STEP1="$LIB/libayanastep1.so"
 LD="$R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 LP="$R/usr/lib/aarch64-linux-gnu"
 # The lib dir path contains "=" (/data/app/~~xxx==/...), which env(1) would
@@ -17,7 +18,7 @@ LP="$R/usr/lib/aarch64-linux-gnu"
 RUNL="$HOME/ayana-run"
 ln -sf "$RUN" "$RUNL"
 AYANA_ENGINE_CHILD_PIDFILE="$HOME/engine-child.pid"
-export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
+export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -41,6 +42,9 @@ run '"$FOUND" "$TMPDIR/found"' 400
 run 'getprop ro.product.cpu.abilist32; "$TRUE32"; echo "32-bit program rc=$?"'
 run 'n=0; i=0; while [ $i -lt 20 ]; do "$HIGH" >/dev/null && n=$((n+1)); i=$((i+1)); done; "$HIGH"; echo "fixed-address runs ok: $n of 20"'
 run '"$LAYOUT32"'
+
+sec "0b. milestone 1 step 1 (boundary, table, BPF, dispatch)"
+run '"$STEP1"' 80
 
 sec "1. app sandbox"
 run 'id; cat /proc/self/attr/current; echo'

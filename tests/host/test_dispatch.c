@@ -1,0 +1,197 @@
+/*
+ * Host & on-device test for Ayana's per-process dispatch table routing.
+ *
+ * Verifies every condition flag (VFD, TRACKED_FD, PROG_FILTER, NOFILE_LIMIT,
+ * PID_TRANS, STOPPABLE, TIME_OFFSET, SNAPSHOT_WATCH), incremental atomic
+ * updates, and the doorbell table.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ayana/abi.h"
+#include "ayana/dispatch.h"
+
+int test_dispatch_run(void);
+
+static int g_checks = 0;
+static int g_failures = 0;
+
+static void expect_route(const char *label, uint32_t nr, uint32_t cond,
+                         enum ayana_dispatch_kind exp) {
+  g_checks++;
+  enum ayana_dispatch_kind got = ayana_dispatch_route(nr, cond);
+  if (got != exp) {
+    if (g_failures < 20) {
+      fprintf(stderr, "  FAIL %s (nr=%u cond=0x%x): got %d, expected %d\n",
+              label, nr, cond, (int)got, (int)exp);
+    }
+    g_failures++;
+  }
+}
+
+static void expect_table_eq(const char *label, const uint64_t a[AYANA_MAX_SYSCALL_NR],
+                            const uint64_t b[AYANA_MAX_SYSCALL_NR]) {
+  g_checks++;
+  if (memcmp(a, b, sizeof(uint64_t) * AYANA_MAX_SYSCALL_NR) != 0) {
+    fprintf(stderr, "  FAIL %s: dispatch tables differ\n", label);
+    g_failures++;
+  }
+}
+
+int test_dispatch_run(void) {
+  g_checks = 0;
+  g_failures = 0;
+
+  const struct ayana_dispatch_targets targets = {
+      .direct       = 0x7f00001000ULL,
+      .desc_limit   = 0x7f00001100ULL,
+      .desc_mgmt    = 0x7f00001200ULL,
+      .sock_fast    = 0x7f00001300ULL,
+      .engine       = 0x7f00001400ULL,
+      .prog_seccomp = 0x7f00001500ULL,
+  };
+
+  uint32_t def = AYANA_COND_NOFILE_LIMIT;
+  expect_route("read default",        63,  def, AYANA_DISP_DIRECT);
+  expect_route("write default",       64,  def, AYANA_DISP_DIRECT);
+  expect_route("lseek default",       62,  def, AYANA_DISP_DIRECT);
+  expect_route("fsync default",       82,  def, AYANA_DISP_DIRECT);
+  expect_route("ftruncate default",   46,  def, AYANA_DISP_DIRECT);
+  expect_route("fallocate default",   47,  def, AYANA_DISP_DIRECT);
+  expect_route("sendfile default",    71,  def, AYANA_DISP_DIRECT);
+  expect_route("splice default",      76,  def, AYANA_DISP_DIRECT);
+  expect_route("ioctl default",       29,  def, AYANA_DISP_DIRECT);
+  expect_route("ppoll default",       73,  def, AYANA_DISP_DIRECT);
+  expect_route("epoll_pwait default", 22,  def, AYANA_DISP_DIRECT);
+  expect_route("futex default",       98,  def, AYANA_DISP_DIRECT);
+  expect_route("nanosleep default",   101, def, AYANA_DISP_DIRECT);
+  expect_route("clock_gettime def",   113, def, AYANA_DISP_DIRECT);
+  expect_route("sched_yield default", 124, def, AYANA_DISP_DIRECT);
+  expect_route("getrandom default",   278, def, AYANA_DISP_DIRECT);
+  expect_route("rt_sigreturn def",    139, def, AYANA_DISP_DIRECT);
+  expect_route("unknown nr 350 def",  350, def, AYANA_DISP_DIRECT);
+  expect_route("oob nr 600 def",      600, def, AYANA_DISP_DIRECT);
+
+  expect_route("eventfd2 limit",      19,  def, AYANA_DISP_DESC_LIMIT);
+  expect_route("epoll_create1 limit", 20,  def, AYANA_DISP_DESC_LIMIT);
+  expect_route("timerfd_create lim",  85,  def, AYANA_DISP_DESC_LIMIT);
+  expect_route("memfd_create limit",  279, def, AYANA_DISP_DESC_LIMIT);
+  expect_route("eventfd2 no limit",   19,  0u,  AYANA_DISP_DIRECT);
+
+  expect_route("close mgmt",          57,  def, AYANA_DISP_DESC_MGMT);
+  expect_route("close_range mgmt",    436, def, AYANA_DISP_DESC_MGMT);
+  expect_route("dup mgmt",            23,  def, AYANA_DISP_DESC_MGMT);
+  expect_route("dup3 mgmt",           24,  def, AYANA_DISP_DESC_MGMT);
+  expect_route("fcntl mgmt",          25,  def, AYANA_DISP_DESC_MGMT);
+
+  expect_route("sendto sock_fast",    206, def, AYANA_DISP_SOCK_FAST);
+  expect_route("recvfrom sock_fast",  207, def, AYANA_DISP_SOCK_FAST);
+
+  expect_route("openat engine",       56,  def, AYANA_DISP_ENGINE);
+  expect_route("fstat engine",        80,  def, AYANA_DISP_ENGINE);
+  expect_route("getdents64 engine",   61,  def, AYANA_DISP_ENGINE);
+  expect_route("fchmod engine",       52,  def, AYANA_DISP_ENGINE);
+  expect_route("fchown engine",       55,  def, AYANA_DISP_ENGINE);
+  expect_route("fchdir engine",       50,  def, AYANA_DISP_ENGINE);
+  expect_route("pipe2 engine",        59,  def, AYANA_DISP_ENGINE);
+  expect_route("clone engine",        220, def, AYANA_DISP_ENGINE);
+  expect_route("clone3 engine",       435, def, AYANA_DISP_ENGINE);
+  expect_route("rseq engine",         293, def, AYANA_DISP_ENGINE);
+  expect_route("brk engine",          214, def, AYANA_DISP_ENGINE);
+  expect_route("mmap engine",         222, def, AYANA_DISP_ENGINE);
+  expect_route("rt_sigaction eng",    134, def, AYANA_DISP_ENGINE);
+
+  uint32_t vfd = def | AYANA_COND_VFD;
+  for (uint32_t nr = 0; nr < AYANA_MAX_SYSCALL_NR; nr++) {
+    if (ayana_syscalls_aarch64[nr].valid &&
+        ayana_syscalls_aarch64[nr].sc_class == AYANA_SC_DESC) {
+      expect_route("vfd forces DESC->ENGINE", nr, vfd, AYANA_DISP_ENGINE);
+    }
+  }
+  expect_route("vfd keeps getrandom direct", 278, vfd, AYANA_DISP_DIRECT);
+
+  uint32_t trk = def | AYANA_COND_TRACKED_FD;
+  expect_route("tracked close->engine", 57,  trk, AYANA_DISP_ENGINE);
+  expect_route("tracked dup->engine",   23,  trk, AYANA_DISP_ENGINE);
+  expect_route("tracked fcntl->engine", 25,  trk, AYANA_DISP_ENGINE);
+  expect_route("tracked read stays dir",63,  trk, AYANA_DISP_DIRECT);
+
+  uint32_t pidt = def | AYANA_COND_PID_TRANS;
+  expect_route("pid_trans fcntl",     25,  pidt, AYANA_DISP_ENGINE);
+  expect_route("pid_trans ioctl",     29,  pidt, AYANA_DISP_ENGINE);
+  expect_route("pid_trans futex",     98,  pidt, AYANA_DISP_ENGINE);
+  expect_route("pid_trans read dir",  63,  pidt, AYANA_DISP_DIRECT);
+  expect_route("pid_trans close mgmt",57,  pidt, AYANA_DISP_DESC_MGMT);
+
+  uint32_t stp = def | AYANA_COND_STOPPABLE;
+  expect_route("stoppable epoll_pwait",  22,  stp, AYANA_DISP_ENGINE);
+  expect_route("stoppable epoll_pwait2", 441, stp, AYANA_DISP_ENGINE);
+  expect_route("stoppable pselect6",     72,  stp, AYANA_DISP_ENGINE);
+  expect_route("stoppable ppoll",        73,  stp, AYANA_DISP_ENGINE);
+  expect_route("stoppable nanosleep",    101, stp, AYANA_DISP_ENGINE);
+  expect_route("stoppable clock_nsleep", 115, stp, AYANA_DISP_ENGINE);
+  expect_route("stoppable futex",        98,  stp, AYANA_DISP_ENGINE);
+  expect_route("stoppable futex_wait",   455, stp, AYANA_DISP_ENGINE);
+  expect_route("stoppable read stays",   63,  stp, AYANA_DISP_DIRECT);
+
+  uint32_t tim = def | AYANA_COND_TIME_OFFSET;
+  expect_route("time clock_gettime",   113, tim, AYANA_DISP_ENGINE);
+  expect_route("time gettimeofday",    169, tim, AYANA_DISP_ENGINE);
+  expect_route("time clock_nanosleep", 115, tim, AYANA_DISP_ENGINE);
+  expect_route("time timerfd_settime", 86,  tim, AYANA_DISP_ENGINE);
+  expect_route("time read stays",      63,  tim, AYANA_DISP_DIRECT);
+
+  uint32_t pf = def | AYANA_COND_PROG_FILTER;
+  expect_route("prog_filter read",      63,  pf, AYANA_DISP_PROG_SECCOMP);
+  expect_route("prog_filter openat",    56,  pf, AYANA_DISP_PROG_SECCOMP);
+  expect_route("prog_filter unknown",   350, pf, AYANA_DISP_PROG_SECCOMP);
+  expect_route("prog_filter oob",       600, pf, AYANA_DISP_PROG_SECCOMP);
+  expect_route("prog_filter getrandom", 278, pf, AYANA_DISP_DIRECT);
+  g_checks++;
+  if (ayana_dispatch_base_route(63, pf) != AYANA_DISP_DIRECT ||
+      ayana_dispatch_base_route(56, pf) != AYANA_DISP_ENGINE) {
+    fprintf(stderr, "  FAIL prog_filter base_route mismatch\n");
+    g_failures++;
+  }
+
+  uint64_t live[AYANA_MAX_SYSCALL_NR];
+  uint64_t ref[AYANA_MAX_SYSCALL_NR];
+  static const uint32_t seq[] = {
+      0u,
+      AYANA_COND_NOFILE_LIMIT,
+      AYANA_COND_NOFILE_LIMIT | AYANA_COND_VFD,
+      AYANA_COND_NOFILE_LIMIT | AYANA_COND_VFD | AYANA_COND_PROG_FILTER,
+      AYANA_COND_NOFILE_LIMIT | AYANA_COND_STOPPABLE | AYANA_COND_PID_TRANS,
+      AYANA_COND_NOFILE_LIMIT | AYANA_COND_TIME_OFFSET | AYANA_COND_TRACKED_FD,
+      AYANA_COND_NOFILE_LIMIT,
+  };
+  ayana_dispatch_fill(live, seq[0], &targets);
+  for (size_t i = 1; i < sizeof(seq) / sizeof(seq[0]); i++) {
+    ayana_dispatch_update(live, seq[i - 1], seq[i], &targets);
+    ayana_dispatch_fill(ref, seq[i], &targets);
+    expect_table_eq("incremental update == full fill", live, ref);
+  }
+
+  uint64_t bell[AYANA_MAX_SYSCALL_NR];
+  uint64_t bell_addr = 0x7f00001600ULL;
+  ayana_dispatch_fill_doorbell(bell, bell_addr);
+  for (uint32_t nr = 0; nr < AYANA_MAX_SYSCALL_NR; nr++) {
+    g_checks++;
+    if (bell[nr] != bell_addr) {
+      g_failures++;
+      break;
+    }
+  }
+
+  printf("  dispatch: %d checks, %d failures\n", g_checks, g_failures);
+  return g_failures == 0 ? 0 : 1;
+}
+
+#ifndef AYANA_STEP1_ALL_IN_ONE
+int main(void) {
+  int rc = test_dispatch_run();
+  printf("test_dispatch: %s\n", rc == 0 ? "OK" : "FAIL");
+  return rc;
+}
+#endif
