@@ -1,4 +1,4 @@
-# Ayana - Execution Model (v5)
+# Ayana - Execution Model (v6)
 
 Status: design complete, foundation verified on device, implementation not
 started (the code in `launcher/` and `probe/` is a prototype and a test
@@ -236,11 +236,12 @@ of backend:
   flags (below for shared storage).
 - `generated`: content produced by the runtime (`/proc` views, `/sys` views,
   cgroup files, the few device nodes the container needs such as
-  `/dev/kmsg` and `/dev/console`). Its content needs no owner: each reader
-  computes it from the current state. Its *changes* have one source, the
-  writer of that state (the keeper, 2.2), which is therefore the one that
-  reports them: change notifications on pollable files (4.9) and inotify
-  events (4.9).
+  `/dev/kmsg` and `/dev/console`). Its content is computed from the
+  container's state, whose one writer is the keeper (2.2); so the keeper
+  serves these files: it produces what a read returns, reports changes
+  to programs that wait on a file, and emits inotify events (4.9). Files
+  that change only on events are kept by the keeper as real files and
+  opened directly (4.9).
 - `external`: a filesystem served by another process over the FUSE
   protocol. Ayana emulates `/dev/fuse`, so a FUSE server inside the
   container works as on Linux; the same protocol serves image mounts

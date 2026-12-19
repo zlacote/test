@@ -254,35 +254,39 @@ per process, traps every syscall once switched on, and absent on the
 device's kernel (verified: EINVAL). The stub with the indirect call costs
 nothing measurable on the device (within noise of a direct syscall).
 
-**B19. Placeholder kinds [4.9].** A descriptor with an owner process is
-one end of a socket to the owner: the kernel counts its copies across
-fork, dup, passing and death, and the owner reads end-of-file at the last
-close (verified on the device), so release on last close is
-exact without any tracking or tracing (an addition here; the review used
-an empty `O_PATH` for these). Readiness is native, so `epoll` (edge
-triggered, nested) is the kernel's own. A descriptor served by the runtime
-alone is an `O_PATH`, on which a stray kernel read or write fails with
-EBADF. *Rejected:* `/dev/null` as placeholder - a stray write would
-silently succeed; `O_PATH` for pollable objects - the kernel refuses it in
-`epoll`, and Ayana would have to reimplement `epoll`; tracking last close
-in shared state - a SIGKILLed holder never decrements, so it would need
-the keeper.
-Additions from the fifth review: the socket placeholder carries only
-lifetime and readiness; requests go over the calling thread's own
-connection to the owner, because replies on a descriptor shared by
-threads or by a forked child could be read by the wrong caller (found in
-an outside review). A regular external file is kept permanently ready,
-as Linux reports regular files (also from the review). Found here: the
-kernel reports an `O_PATH` placeholder as invalid in `poll` (verified),
-so `poll` and `select` of a process with virtual descriptors go to the
-engine; generated files that Linux makes pollable (`/sys`, cgroup files,
-`mountinfo`, `/proc/sys`; systemd waits on them) and generated
-descriptions shared with another process (fork, `SCM_RIGHTS`,
-`pidfd_getfd`) are served by the keeper through a socket placeholder,
-because only then are the change notification and the shared offset
-exact. A description becomes keeper-served at the moment it is shared or
-first polled, so the common case (a program reading `/proc` files)
-costs no request.
+**B19. One kind of placeholder: a socket to the descriptor's owner; the
+keeper owns generated files [4.9].** A placeholder holds the number in the
+kernel; its socket end makes the kernel count copies across fork, dup,
+passing, `pidfd_getfd` and death, and tells the owner of the last close
+(verified on the device), and it gives native readiness. Requests go
+over the calling thread's own connection, because replies on a
+descriptor shared by threads or by a forked child could be read by the
+wrong caller (fifth outside review). A received descriptor is recognised
+by its socket cookie (`SO_COOKIE`, 64 bits, never reused) in a table in
+the shared state (sixth outside review proposed the inode number, which
+the kernel can reuse after wrapping). The keeper keeps its ends in a
+descriptor store, a socket queue held by every engine, so a new keeper
+takes them over (as systemd's file descriptor store keeps services'
+descriptors across restarts).
+History. v5 had a second kind: an `O_PATH` descriptor for generated files
+private to one process, served in the process itself. It needed three
+extra mechanisms: `poll` through the engine because the kernel reports
+an `O_PATH` descriptor as invalid (verified), conversion to a keeper
+socket on fork, `SCM_RIGHTS` and first poll, and for `pidfd_getfd` a
+change made inside the holder through ptrace. The sixth outside review
+showed these cost more than they save; it first proposed a memfd
+instead and then rejected it itself (a shared memfd has no lock between
+holders for regenerating its content, is always open for writing, and
+still needs conversion); here it was checked that the one remaining cost
+is small: a generated file read costs one round trip (~16 us on the
+device) for its first read, ordinary programs open no changing
+generated file at all (the ones they read are real files, C25), and
+`ps aux` over 50 processes spends a few milliseconds more.
+*Rejected:* `O_PATH` for private generated files - the three mechanisms
+above; memfd - see above; pipes or eventfd - no last-close notice; an
+`O_PATH` for regular files of an owner - a stray read or write must not
+succeed, and its `poll` is wrong; a count of holders in shared state - a
+SIGKILLed holder never decrements, so it would need the keeper.
 
 **B20. One dispatch table per process; every stub looks up the number in
 x8; a header page at a fixed address points to it [4.8].** glibc 2.41
@@ -334,7 +338,17 @@ before it, because its heap grows after it. A program cannot see the
 blocks, so to it their ranges are free: the engine answers `munmap`,
 `mprotect` and `madvise` there as for unmapped memory, and a fixed
 mapping over a block returns its sites to their original code and takes
-the range. Found here too: a patched copy of a page must keep `PROT_BTI` (Debian
+the range. Retiring a block while another thread is inside it (sixth outside
+review: the fixed mapping could pull the code from under a running
+thread). The review proposed stopping the process's threads; that would
+disturb any thread sleeping in a syscall (EINTR, longer timeouts,
+measured), so instead: the sites are returned to their original code
+first, so no thread can enter; a thread coming back from the runtime to
+a retired block resumes through `rt_sigreturn` with a frame the runtime
+builds; and the engine waits until every thread has been seen outside
+the block once, reading each thread's state without stopping it
+(`/proc/self/task/<tid>/syscall`, device probe R).
+Found here too: a patched copy of a page must keep `PROT_BTI` (Debian
 code is built with branch protection and the reference CPU enforces it),
 and addresses are compared after stripping a top-byte tag, as the kernel
 does for programs that enabled the tagged address ABI.
@@ -463,6 +477,17 @@ removed, before any program runs. *Rejected:* copying on link (the
 prototype's emulation) - writes through one name would not appear under the
 other; converting in two steps (move, then symlink) - the file is missing
 in between.
+Additions from the sixth outside review, all accepted: link counts and
+store removals go through the keeper (two processes linking at once
+could lose an update of the count); a store link must work inside a
+chroot (debootstrap, podman), where the kernel reads its absolute target
+inside the chroot; `O_TMPFILE` plus `linkat` (git, dpkg, systemd) needs a
+store entry from the start, since an unnamed file cannot be exchanged
+into place. The review proposed recognising a store link in a chroot
+only after ENOENT; here the engine recognises it by its target's prefix,
+which carries a random per-container token, whenever it meets one,
+because a chroot may contain its own `/.ayana` (a nested container's
+tree) and then the kernel would open the wrong file without any error.
 
 **C17. Owners of symlinks, FIFOs and socket files in an inode-keyed table
 [3.2].** These objects cannot carry `user.*` xattrs; they must stay real
@@ -535,6 +560,32 @@ symlink elsewhere can point into the mount; resolving every path
 component by component for everyone - slow, and needed only in the rare
 namespaces with run-time mounts.
 
+**C30. Opening `/proc/<pid>/fd/N` reopens the object, never a name
+[4.9].** bash's `<(command)` passes `/dev/fd/63`, a pipe; a deleted file
+has no name. A real descriptor is reopened through the real
+`/proc/<real pid>/fd/N` (device probe R), a virtual one by its owner.
+Found in the sixth outside review.
+
+**D8. What others read about a process: rarely-changing records in the
+shared state, frequently-changing ones at a fixed offset of the
+process's window under a sequence counter [4.5].** v5 did not say how
+the keeper or another engine reads a process's virtual signal mask,
+limits or open hard-link names, which live in its own memory (found in
+the sixth outside review). Reading them with `process_vm_readv` (allowed
+between the app's processes) from a fixed place, retrying while the
+counter shows a change, needs no stop and no request. *Rejected:* moving
+them to the shared state - a `sigprocmask` would become a request to the
+keeper.
+
+**C29. Only the namespace's root `dir` is resolved with `RESOLVE_IN_ROOT`;
+other `dir` mounts with `RESOLVE_BENEATH` [3.1].** `RESOLVE_IN_ROOT`
+reads an absolute symlink from the directory it is given; in a `/tmp`
+mount, `/tmp/sh -> /usr/bin/sh` would have meant `/tmp/usr/bin/sh`. With
+`RESOLVE_BENEATH` the kernel answers EXDEV for absolute symlinks and `..`
+leaving the mount, and the engine continues from the virtual path, as
+for relative paths. Found in the sixth outside review; v5 said every
+`dir` mount was resolved inside itself.
+
 **C20. Four backend kinds: dir, passthrough, generated, external (FUSE
 protocol) [3.1].** Eight kinds had duplicates: root filesystem and tmpfs
 are the same thing (a directory resolved in-root), and image, FUSE and
@@ -577,7 +628,8 @@ exists, the owner serves `read` and `write` of the file through it, so
 descriptor I/O and mappings never disagree.
 
 **C25. Generated files whose content changes are virtual descriptors,
-produced anew on every read from the start [4.9].** `top`, `ps` and `free`
+produced anew on every read from the start; files that change only on
+events are real files written by the keeper [4.9].** `top`, `ps` and `free`
 keep `/proc/stat`, `/proc/meminfo` and the like open and read them again
 at offset 0; Linux regenerates the content each time. The earlier design
 produced read-only generated files once at open into a real file, which
@@ -585,6 +637,12 @@ would freeze such monitors on their first sample. Found in this review
 (not in the outside one). *Rejected:* a copy at open - stale; regenerating
 into the real file on every `lseek` - lseek and pread are descriptor
 syscalls anyway, so the virtual descriptor is the simpler, exact form.
+Sixth outside review: the generated files that ordinary programs read at
+start (`/proc/cpuinfo`, `/sys/devices/system/cpu/online` that glibc reads
+to count processors, `/proc/version`) change only on events, so they are
+real files the keeper writes, like `/etc/resolv.conf` (C26), and cost
+nothing; `/proc/meminfo`, which apps may read and which shows what Linux
+would, is a passthrough row.
 
 **C26. Files that containers usually mount one by one (`/etc/resolv.conf`,
 `/etc/hosts`, `/etc/hostname`, `/etc/localtime`) are real files written by
@@ -645,6 +703,9 @@ engine binds a high port and keeps a container-wide virtual-to-real
 table, applied to both ends of local connections (bind, connect, sendto
 inward; getsockname, getpeername, accept, recvfrom outward). The DNS
 proxy (C28) sits behind the same table, so it never depends on port 53.
+The table matches as the kernel delivers: a wildcard bind (`0.0.0.0`,
+`::` without `IPV6_V6ONLY`) answers every local address, a specific bind
+takes precedence for its address (sixth outside review).
 *Rejected:* remapping only by a fixed list of low ports - the refusal is
 by protocol and address too, and the kernel's EACCES is the exact
 signal.
@@ -854,6 +915,16 @@ mid-run. Cache quota is therefore useless to Ayana (the author agreed).
 service; no app can prevent that. The goal changed from "not being killed"
 to "being killed loses little", the way databases survive crashes instead
 of avoiding them. *Rejected:* accepting the kill as "the one limit".
+Sixth review: snapshots became a separable layer (9). Session restore
+(terminals, scrollback, working directories, init started again, the
+user's start list; execution-model 7) works on every device and needs
+nothing from them; snapshots are switched per container and offered only
+where the census finds what restore needs. Nothing outside section 9
+depends on them, and a container without them pays nothing: the engine
+performs waits only for processes Ayana may stop (a container with
+snapshots, an emulated `cpu.max` or freeze), and sockets with timeouts
+are virtual only there. The sixth outside review argued for removing
+them altogether; the author decides (H).
 
 **E2. UI process separate from engine processes [2.2].** Android kills a
 dying app process together with its child processes; container processes
@@ -883,7 +954,8 @@ invisible either: measured on a host, `epoll_wait` returns EINTR and
 `select` overruns by the stop's length (Linux documents the same for stop
 signals), while `nanosleep` and `poll` continue exactly. So blocking waits
 are performed by the engine, which knows their deadlines and continues
-them after its own stops, and after a restore. B1 does not apply: the
+them after its own stops, and after a restore (sixth review: only in
+processes Ayana may stop, see E1). B1 does not apply: the
 tracer is attached only for the milliseconds of a snapshot (or is the
 keeper already, D1). Reads and writes without a timeout continue
 transparently after a stop (verified on a host); sockets with timeouts are
@@ -997,7 +1069,13 @@ glibc stores vDSO function addresses, so the vDSO is moved back to its
 old address (verified), or after a kernel update replaced there by the
 runtime's forwarding image. The window is at the same address in every
 process, so restore code there can clear the new exec's own stack and
-mappings. *Rejected:* reading and setting keys with ptrace - not
+mappings. Probe Q reported "refused" for switching the keys off; that was a bug in
+the probe (its signing step never ran), found while answering the sixth
+outside review, which had suspected a different bug in the call and also
+claimed that some new phones refuse this call outright (not verified).
+Probe R repeats the test. Snapshots are offered only on devices where
+switching the keys off works; containers without snapshots keep them.
+*Rejected:* reading and setting keys with ptrace - not
 available; keeping the keys and restarting every process at restore -
 snapshots would be useless on current phones; switching keys off only
 at restore - addresses already signed would still carry their
@@ -1005,9 +1083,15 @@ signatures and fault.
 
 **E13 addition.** The keeper cannot page another process's memory in or
 out with `process_madvise` (EPERM on the device). It brings swapped
-memory back by reading it from outside (`process_vm_readv`) and has each
-process page it out again by running `madvise` in a stopped thread
-through ptrace (device probe Q).
+memory back by reading it from outside (`process_vm_readv`; device probe
+Q: 16 MB in 24 ms). For the page-out it rings the process's doorbell: it
+writes the address of a work table into the process's header page
+(`process_vm_writev`), and the process's next syscall pages the memory
+out and restores its table (execution-model 4.8). Running `madvise` in a
+stopped thread through ptrace worked in probe Q and was rejected (sixth
+outside review): a thread stopped inside a sleeping syscall has a
+restart pending that replaced registers disturb. When memory is short,
+nothing is brought in before the freeze.
 
 **E10. Automatic wake lock while the container works [9].** Android lets
 the CPU sleep with the screen off even with a foreground service, which
@@ -1142,6 +1226,14 @@ renders into what the screen shows, with no copy. The drivers are found
 through `/etc/vulkan/icd.d`, not
 `VK_DRIVER_FILES` (the review's suggestion), which would hide drivers the
 user installs.
+Sixth outside review: a driver is loaded by the container's own Vulkan
+loader, so it must be built for the image's C library (glibc, musl); one
+built for Android's C library cannot be loaded there. The forwarding
+driver is small and ships in the app, one build per C library; Mesa's
+Adreno driver is large and useful only on Adreno, so it is downloaded on
+first use for the image's C library into the app's files and mapped from
+there (allowed for a file left unmodified after writing; the code cache
+relies on the same).
 
 **G16. Helpers are separate processes, one per job [2.2].** The network
 helper, each image or overlay owner, the display, audio and GPU servers.
@@ -1212,8 +1304,11 @@ for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
 
 - Store-policy acceptance of `specialUse` for distribution through Google
   Play is unknown until submission; other stores have no such review.
-- Whether snapshots (9) ship in the first release. The author is unsure:
-  the feature is unique and very useful, and it is the most complex part.
-  The design keeps it (its foundation costs on steps 1-9 are only engine-
-  performed waits and the record of files opened for writing); the decision
-  is taken once steps 1-8 run on the phone and real kill rates are known.
+- Whether snapshots (9) stay in the design. The sixth outside review
+  argued for removing them: they are the most complex part and each
+  round of device probes met a new obstacle (pointer authentication,
+  swap, and future CPU features such as memory tagging and shadow stacks
+  that may need kernel help to restore). Against removal: the decisive
+  obstacle so far came from a probe bug, every other one has a measured
+  answer, and the layer is separable (E1), so the foundation (steps 1-9)
+  is the same either way. Asked of the author.
