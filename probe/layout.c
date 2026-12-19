@@ -1,8 +1,8 @@
 /*
  * Address space probe for a fixed runtime address: prints where the kernel
  * puts the stack, the vDSO and ordinary mappings, and tries a fixed mapping
- * (without replacing anything) at each candidate address. Built for 32-bit
- * ARM to find a runtime range in a 32-bit process.
+ * (without replacing anything) at each candidate address, then reserves the
+ * runtime's window and uses a page in it. Built for 32-bit ARM.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -28,5 +28,16 @@ int main(void) {
     printf("  1 MB fixed at %#lx: %s\n", (unsigned long)cand[i], ok ? "ok" : r == MAP_FAILED ? strerror(errno) : "placed elsewhere");
     if (r != MAP_FAILED) munmap(r, 1 << 20);
   }
+  /* The runtime's whole window in a 32-bit process: reserve, then use a
+   * page inside it. */
+  void *w = mmap((void *)0xe0000000u, 16u << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (w != (void *)0xe0000000u) {
+    printf("  16 MB window at 0xe0000000: %s\n", strerror(errno));
+    return 0;
+  }
+  char *pg = (char *)w + (8u << 20);
+  int e = mprotect(pg, 4096, PROT_READ | PROT_WRITE) ? errno : 0;
+  if (!e) pg[0] = 1;
+  printf("  16 MB window at 0xe0000000: reserved; page inside: %s\n", e ? strerror(e) : "ok");
   return 0;
 }

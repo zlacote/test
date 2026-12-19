@@ -30,6 +30,12 @@
  *      declares itself non-dumpable, descriptor and credential passing,
  *      signalfd, a real subreaper for a container's pid 1, syscall user
  *      dispatch, the cost of an indirect call to a syscall gate.
+ *   M. fifth review: ctime of a file written again through an already dirty
+ *      shared page, flock between processes and its release on SIGKILL, a
+ *      256 MB reserved window at the runtime's address, a breakpoint
+ *      written by ptrace into file-backed code, the round-trip latency
+ *      between processes (a request to the keeper), binding ports 22 and
+ *      53.
  * Usage: foundation DIR   (DIR: a writable scratch directory)
  */
 #define _GNU_SOURCE
@@ -70,6 +76,9 @@
 #include <pthread.h>
 #include <dirent.h>
 #include <sys/signalfd.h>
+#include <sys/file.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 #define WRONG 250
 #define NR_OPENAT2 437
@@ -1448,6 +1457,167 @@ static int l_stub_cost(void) {
 static int l_stub_cost(void) { printf("    (arm64 only)\n"); return 0; }
 #endif
 
+/* ---------------- M. fifth review ---------------- */
+static int m_ctime_dirty(void) {
+  char path[1300];
+  snprintf(path, sizeof path, "%s/m-shared", dir);
+  int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+  if (fd < 0 || ftruncate(fd, 4096)) return errno;
+  char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (m == MAP_FAILED) return errno;
+  m[0] = 1;
+  struct stat a, b, c;
+  fstat(fd, &a);
+  usleep(1100000);
+  m[1] = 2; /* same page, already dirty */
+  fstat(fd, &b);
+  msync(m, 4096, MS_SYNC);
+  usleep(1100000);
+  m[2] = 3; /* page clean again after msync */
+  fstat(fd, &c);
+  printf("    shared mapping: second write to a dirty page changed ctime: %s; write after msync changed it: %s\n",
+         a.st_ctim.tv_sec != b.st_ctim.tv_sec || a.st_ctim.tv_nsec != b.st_ctim.tv_nsec ? "yes" : "no",
+         b.st_ctim.tv_sec != c.st_ctim.tv_sec || b.st_ctim.tv_nsec != c.st_ctim.tv_nsec ? "yes" : "no");
+  munmap(m, 4096);
+  close(fd);
+  return 0;
+}
+static int m_flock(void) {
+  char path[1300];
+  snprintf(path, sizeof path, "%s/m-lock", dir);
+  int p[2];
+  if (pipe(p)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    int fd = open(path, O_CREAT | O_RDWR, 0600);
+    if (flock(fd, LOCK_EX)) _exit(1);
+    if (write(p[1], "l", 1) != 1) _exit(1);
+    pause();
+    _exit(0);
+  }
+  char x;
+  if (read(p[0], &x, 1) != 1) return WRONG;
+  int fd = open(path, O_CREAT | O_RDWR, 0600);
+  int busy = flock(fd, LOCK_EX | LOCK_NB) ? errno : 0;
+  long t = now_ns();
+  kill(c, SIGKILL);
+  waitpid(c, 0, 0);
+  int got = flock(fd, LOCK_EX | LOCK_NB) ? errno : 0;
+  printf("    second process: %s while held; after the holder was killed: %s (%ld us)\n",
+         busy ? strerror(busy) : "got it", got ? strerror(got) : "got it", (now_ns() - t) / 1000);
+  return busy == EWOULDBLOCK && got == 0 ? 0 : WRONG;
+}
+static int m_window(void) {
+  void *base = (void *)0x7f00000000UL;
+  size_t len = 256UL << 20;
+  void *r = mmap(base, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  if (r != base) { printf("    reserve 256 MB at %p: %s\n", base, strerror(errno)); return WRONG; }
+  char *pg = (char *)base + (100UL << 20);
+  int e = mprotect(pg, 4096, PROT_READ | PROT_WRITE) ? errno : 0;
+  if (!e) pg[0] = 7;
+  printf("    reserve 256 MB at %p: ok; use a page inside it: %s\n", base, e ? strerror(e) : "ok");
+  munmap(base, len);
+  return e ? WRONG : 0;
+}
+static int m_poketext(void) {
+#if defined(__aarch64__)
+  static const uint32_t ret1[] = {0x52800020, 0xd65f03c0};
+  const long patched = 0xd65f03c052800540L; /* mov w0,#42; ret */
+#else
+  static const unsigned char ret1[] = {0xb8, 1, 0, 0, 0, 0xc3};
+  const long patched = 0xc30000002ab8L;
+#endif
+  char path[1300];
+  snprintf(path, sizeof path, "%s/m-code", dir);
+  int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600);
+  char page[4096] = {0};
+  memcpy(page, ret1, sizeof ret1);
+  if (fd < 0 || write(fd, page, sizeof page) != (ssize_t)sizeof page) return errno;
+  void *code = mmap(0, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);
+  if (code == MAP_FAILED) return errno;
+  int p[2];
+  if (pipe(p)) return errno;
+  pid_t c = fork();
+  if (c == 0) {
+    raise(SIGSTOP);
+    int v = ((int (*)(void))code)();
+    if (write(p[1], &v, sizeof v) != sizeof v) _exit(1);
+    _exit(0);
+  }
+  int st;
+  waitpid(c, &st, WUNTRACED);
+  int e = ptrace(PTRACE_SEIZE, c, 0, 0) ? errno : 0;
+  if (!e) {
+    ptrace(PTRACE_INTERRUPT, c, 0, 0);
+    waitpid(c, &st, 0);
+    e = ptrace(PTRACE_POKETEXT, c, code, (void *)patched) ? errno : 0;
+    ptrace(PTRACE_DETACH, c, 0, 0);
+  }
+  kill(c, SIGCONT);
+  int v = 0;
+  struct pollfd pf = {p[0], POLLIN, 0};
+  int ok = poll(&pf, 1, 3000) > 0 && read(p[0], &v, sizeof v) == sizeof v;
+  waitpid(c, &st, 0);
+  printf("    write into a child's file-backed code with ptrace: %s; the child then ran: %s\n",
+         e ? strerror(e) : "ok", ok ? (v == 42 ? "the new code" : "the old code") : "nothing (crashed)");
+  return e == 0 && ok && v == 42 ? 0 : WRONG;
+}
+static int m_ipc(void) {
+  enum { N = 20000 };
+  int sp[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sp)) return errno;
+  volatile uint32_t *w = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  w[0] = 0;
+  pid_t c = fork();
+  if (c == 0) {
+    char b;
+    for (int i = 0; i < N; i++) {
+      if (read(sp[1], &b, 1) != 1 || write(sp[1], &b, 1) != 1) _exit(1);
+    }
+    for (uint32_t i = 0; i < N; i++) {
+      while (w[0] != 2 * i + 1) syscall(__NR_futex, w, FUTEX_WAIT, 2 * i, 0, 0, 0);
+      w[0] = 2 * i + 2;
+      syscall(__NR_futex, w, FUTEX_WAKE, 1, 0, 0, 0);
+    }
+    _exit(0);
+  }
+  char b = 'x';
+  long t = now_ns();
+  for (int i = 0; i < N; i++) {
+    if (write(sp[0], &b, 1) != 1 || read(sp[0], &b, 1) != 1) return WRONG;
+  }
+  long sock = (now_ns() - t) / N;
+  t = now_ns();
+  for (uint32_t i = 0; i < N; i++) {
+    w[0] = 2 * i + 1;
+    syscall(__NR_futex, w, FUTEX_WAKE, 1, 0, 0, 0);
+    while (w[0] != 2 * i + 2) syscall(__NR_futex, w, FUTEX_WAIT, 2 * i + 1, 0, 0, 0);
+  }
+  long fut = (now_ns() - t) / N;
+  waitpid(c, 0, 0);
+  printf("    round trip to another process: socket %ld ns, shared memory with futex %ld ns\n", sock, fut);
+  return 0;
+}
+static int m_low_ports(void) {
+  int u = socket(AF_INET, SOCK_DGRAM, 0);
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(53)};
+  inet_pton(AF_INET, "127.0.0.53", &a.sin_addr);
+  int e53 = bind(u, (struct sockaddr *)&a, sizeof a) ? errno : 0;
+  int t = socket(AF_INET, SOCK_STREAM, 0);
+  int one = 1;
+  setsockopt(t, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  struct sockaddr_in b = {.sin_family = AF_INET, .sin_port = htons(22)};
+  int e22 = bind(t, (struct sockaddr *)&b, sizeof b) ? errno : 0;
+  char v[16] = {0};
+  int f = open("/proc/sys/net/ipv4/ip_unprivileged_port_start", O_RDONLY);
+  if (f >= 0) { if (read(f, v, sizeof v - 1) < 0) v[0] = 0; close(f); }
+  printf("    bind udp 127.0.0.53:53 %s, tcp :22 %s; ip_unprivileged_port_start: %s\n", e53 ? strerror(e53) : "ok",
+         e22 ? strerror(e22) : "ok", f < 0 ? "unreadable" : v);
+  close(u);
+  close(t);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (argc < 2) { fprintf(stderr, "usage: foundation DIR\n"); return 2; }
@@ -1539,5 +1709,13 @@ int main(int argc, char **argv) {
   guarded("real subreaper as pid 1", l_subreaper_pid1);
   guarded("syscall user dispatch", l_sud);
   guarded("stub with indirect gate cost", l_stub_cost);
+
+  printf("\n-- M. fifth review --\n");
+  guarded("ctime and dirty shared pages", m_ctime_dirty);
+  guarded("flock between processes", m_flock);
+  guarded("256 MB window at runtime address", m_window);
+  guarded("ptrace write into file-backed code", m_poketext);
+  guarded("process round-trip latency", m_ipc);
+  guarded("low ports 22 and 53", m_low_ports);
   return 0;
 }

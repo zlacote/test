@@ -6,6 +6,7 @@ import android.content.ContentValues;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.net.ConnectivityManager;
+import android.net.DnsResolver;
 import android.net.LinkProperties;
 import android.net.Network;
 import android.net.Uri;
@@ -179,6 +180,7 @@ public class MainActivity extends Activity {
                     + (mi.threshold >> 20) + " MB, low now " + mi.lowMemory + ", total " + (mi.totalMem >> 20) + " MB");
             append(engineCost());
             append(engineSlots());
+            append(dnsRawQuery());
             File script = new File(getFilesDir(), "apptest.sh");
             try (InputStream in = getAssets().open("apptest.sh"); OutputStream out = new FileOutputStream(script)) {
                 copy(in, out, -1);
@@ -215,6 +217,45 @@ public class MainActivity extends Activity {
         } catch (Throwable e) {
             return "storage: " + e;
         }
+    }
+
+    /**
+     * Raw DNS queries through Android's own resolver, which follows Private
+     * DNS, VPNs and network changes: the candidate source for the
+     * container's DNS proxy.
+     */
+    private String dnsRawQuery() {
+        StringBuilder sb = new StringBuilder("android raw DNS:");
+        String[] names = {"deb.debian.org", "deb.debian.org", "debian.org"};
+        int[] types = {1, 28, 16};
+        String[] typeNames = {"A", "AAAA", "TXT"};
+        for (int i = 0; i < names.length; i++) {
+            final String[] out = {"timeout"};
+            final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+            long t0 = System.nanoTime();
+            try {
+                DnsResolver.getInstance().rawQuery(null, names[i], DnsResolver.CLASS_IN, types[i],
+                        DnsResolver.FLAG_EMPTY, Runnable::run, null, new DnsResolver.Callback<byte[]>() {
+                            @Override
+                            public void onAnswer(byte[] answer, int rcode) {
+                                out[0] = "rcode " + rcode + ", " + answer.length + " bytes";
+                                done.countDown();
+                            }
+
+                            @Override
+                            public void onError(DnsResolver.DnsException e) {
+                                out[0] = "error " + e.getMessage();
+                                done.countDown();
+                            }
+                        });
+                done.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (Throwable e) {
+                out[0] = e.toString();
+            }
+            sb.append("\n  ").append(typeNames[i]).append(' ').append(names[i]).append(": ").append(out[0])
+                    .append(" (").append((System.nanoTime() - t0) / 1000000).append(" ms)");
+        }
+        return sb.toString();
     }
 
     /** DNS servers of the active network first (what Android itself uses), public ones as fallback. */
