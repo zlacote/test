@@ -16,7 +16,8 @@ CFLAGS_FREESTANDING := -std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-prote
 EXTRA_CFLAGS ?=
 
 GEN_HEADERS := $(GEN_DIR)/syscall_table_gen.h $(GEN_DIR)/bpf_filter_gen.h
-OBJS := $(OBJ_DIR)/filter.o $(OBJ_DIR)/dispatch.o
+CORE_MODS := filter dispatch util uaccess alloc stacks fd_policy brk elf_load engine_min
+OBJS := $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(CORE_MODS)))
 
 .PHONY: all generate check-invariants clean
 
@@ -27,13 +28,13 @@ generate: $(GEN_HEADERS)
 $(GEN_HEADERS): syscalls/$(ARCH).tbl ../tools/gen-syscalls.py
 	$(PYTHON) ../tools/gen-syscalls.py --arch $(ARCH) --table syscalls/$(ARCH).tbl --out-dir $(GEN_DIR)
 
-$(OBJ_DIR)/%.o: runtime/%.c $(GEN_HEADERS) include/ayana/abi.h include/ayana/dispatch.h include/ayana/filter.h
+$(OBJ_DIR)/%.o: runtime/%.c $(GEN_HEADERS)
 	@mkdir -p $(OBJ_DIR)
 	$(CC) $(CFLAGS_FREESTANDING) $(EXTRA_CFLAGS) -c $< -o $@
 
 check-invariants: $(OBJS)
 	@for obj in $(OBJS); do \
-	  undef=$$($(NM) -u "$$obj" | awk '$$2 != "ayana_syscalls_aarch64"'); \
+	  undef=$$($(NM) -u "$$obj" | awk '$$2 !~ /^ayana_/'); \
 	  if [ -n "$$undef" ]; then \
 	    echo "ERROR: external symbols found in $$obj:"; \
 	    echo "$$undef"; \

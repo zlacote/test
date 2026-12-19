@@ -35,7 +35,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Host tests (core invariants, BPF simulator, dispatch)
+      - name: Host tests (core invariants, BPF simulator, dispatch, step2a)
         run: |
           mkdir -p build_out
           bash tests/host/run.sh 2>&1 | tee -a build_out/build.log

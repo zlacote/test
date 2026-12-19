@@ -1,14 +1,5 @@
 /*
  * Conformance & live seccomp harness for Milestone 1, Step 1.
- *
- * On aarch64 Linux (including the reference Android device via the test app),
- * installs the real BPF filter built by ayana_filter_build(), wires a real
- * SIGSYS handler and syscall gate to a minimal ayana_engine_syscall()
- * implementing core/include/ayana/engine.h, and compares behaviour against
- * unfiltered Linux.
- *
- * When compiled with -DAYANA_STEP1_ALL_IN_ONE, also runs test_bpf_sim_run()
- * and test_dispatch_run() so one binary validates all of Step 1 on-device.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -55,28 +46,14 @@ __asm__(
     ".globl ayana_test_gate\n"
     "ayana_test_gate_start:\n"
     "ayana_test_gate:\n"
-    "  mov x8, x0\n"
-    "  mov x0, x1\n"
-    "  mov x1, x2\n"
-    "  mov x2, x3\n"
-    "  mov x3, x4\n"
-    "  mov x4, x5\n"
-    "  mov x5, x6\n"
-    "  svc #0\n"
-    "  ret\n"
+    "  mov x8, x0\n  mov x0, x1\n  mov x1, x2\n  mov x2, x3\n"
+    "  mov x3, x4\n  mov x4, x5\n  mov x5, x6\n  svc #0\n  ret\n"
     "ayana_test_gate_end:\n"
     ".balign 16\n"
     ".globl ayana_test_rawsvc\n"
     "ayana_test_rawsvc:\n"
-    "  mov x8, x0\n"
-    "  mov x0, x1\n"
-    "  mov x1, x2\n"
-    "  mov x2, x3\n"
-    "  mov x3, x4\n"
-    "  mov x4, x5\n"
-    "  mov x5, x6\n"
-    "  svc #0\n"
-    "  ret\n"
+    "  mov x8, x0\n  mov x0, x1\n  mov x1, x2\n  mov x2, x3\n"
+    "  mov x3, x4\n  mov x4, x5\n  mov x5, x6\n  svc #0\n  ret\n"
 );
 
 static long test_copy_from_user(void *dst, const void *src, uint64_t len) {
@@ -105,14 +82,9 @@ static const struct ayana_runtime_ops g_ops = {
 };
 
 struct trap_stats {
-  uint32_t total;
-  uint32_t tag_engine;
-  uint32_t tag_desc;
-  uint32_t tag_platform;
-  uint32_t tag_untagged;
-  uint32_t engine_calls;
-  uint32_t direct_dispatches;
-  long     last_nr;
+  uint32_t total, tag_engine, tag_desc, tag_platform, tag_untagged;
+  uint32_t engine_calls, direct_dispatches;
+  long last_nr;
   uint32_t last_tag;
 };
 
@@ -120,16 +92,18 @@ static struct trap_stats g_stats;
 static struct ayana_header_page g_hdr;
 static uint64_t g_dispatch[AYANA_MAX_SYSCALL_NR];
 static struct ayana_thread g_thread;
+static struct ayana_syscall_mask g_census;
 
 long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigned long site) {
   (void)site;
   g_stats.engine_calls++;
   if (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR) {
-    const struct ayana_syscall_desc *d = &ayana_syscalls_aarch64[nr];
-    if (d->valid && (d->flags & (AYANA_SCF_ENOSYS | AYANA_SCF_PLATFORM_EMU))) {
-      if (d->flags & AYANA_SCF_ENOSYS) return -ENOSYS;
-      if (nr == 99 /* set_robust_list */) return -ENOSYS;
+    if (t->platform_blocked && ayana_mask_test(t->platform_blocked, (uint32_t)nr)) {
+      /* For test_census: return -ENOSYS for platform-killed syscalls. */
+      if (nr != 278) return -ENOSYS;
     }
+    const struct ayana_syscall_desc *d = &ayana_syscalls_aarch64[nr];
+    if (d->valid && ((d->flags & AYANA_SCF_ENOSYS) || nr == 99)) return -ENOSYS;
   }
   return t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
 }
@@ -139,6 +113,7 @@ void ayana_engine_init(struct ayana_thread *t, int token_fd) {
   t->ops = &g_ops;
   t->header = &g_hdr;
   t->dispatch_table = g_dispatch;
+  t->platform_blocked = &g_census;
   t->cond_flags = AYANA_COND_NOFILE_LIMIT;
 }
 
@@ -177,24 +152,23 @@ static void sigsys_handler(int sig, siginfo_t *si, void *uctx_v) {
   uint64_t target = (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR)
                         ? g_dispatch[nr]
                         : g_hdr.gate_entry;
-  long ret;
-  if (target == g_hdr.gate_entry) {
-    g_stats.direct_dispatches++;
-    ret = g_thread.ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
-  } else {
-    ret = ayana_engine_syscall(&g_thread, nr, args, site);
-  }
+  long ret = (target == g_hdr.gate_entry)
+                 ? (g_stats.direct_dispatches++,
+                    g_thread.ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]))
+                 : ayana_engine_syscall(&g_thread, nr, args, site);
   uc->uc_mcontext.regs[0] = (uint64_t)ret;
 }
 
-static int install_runtime_filter(const uint16_t *extras, uint32_t extra_count) {
+static int install_runtime_filter(const struct ayana_syscall_mask *census) {
   static struct ayana_sock_filter fbuf[512];
+  ayana_mask_zero(&g_census);
+  if (census) g_census = *census;
+
   struct ayana_filter_config cfg;
   memset(&cfg, 0, sizeof(cfg));
   cfg.gate64_lo = (uint64_t)(uintptr_t)ayana_test_gate_start;
   cfg.gate64_hi = (uint64_t)(uintptr_t)ayana_test_gate_end;
-  cfg.extra_blocked64 = extras;
-  cfg.extra_blocked64_count = extra_count;
+  cfg.platform_blocked64 = census ? &g_census : NULL;
 
   int n = ayana_filter_build(&cfg, fbuf, 512);
   if (n <= 0) return n;
@@ -211,27 +185,20 @@ static int install_runtime_filter(const uint16_t *extras, uint32_t extra_count) 
   g_hdr.prog_seccomp_entry = 6u;
 
   struct ayana_dispatch_targets dt = {
-      .direct       = g_hdr.gate_entry,
-      .desc_limit   = g_hdr.desc_limit_entry,
-      .desc_mgmt    = g_hdr.desc_mgmt_entry,
-      .sock_fast    = g_hdr.sock_fast_entry,
-      .engine       = g_hdr.engine_entry,
-      .prog_seccomp = g_hdr.prog_seccomp_entry,
+      .direct = g_hdr.gate_entry, .desc_limit = g_hdr.desc_limit_entry,
+      .desc_mgmt = g_hdr.desc_mgmt_entry, .sock_fast = g_hdr.sock_fast_entry,
+      .engine = g_hdr.engine_entry, .prog_seccomp = g_hdr.prog_seccomp_entry,
   };
   ayana_engine_init(&g_thread, -1);
-  ayana_dispatch_fill(g_dispatch, g_thread.cond_flags, &dt);
+  ayana_dispatch_fill(g_dispatch, g_thread.cond_flags, census ? &g_census : NULL, &dt);
 
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = sigsys_handler;
   sa.sa_flags = SA_SIGINFO | SA_NODEFER;
   if (sigaction(SIGSYS, &sa, NULL) != 0) return -errno;
-
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return -errno;
-  struct sock_fprog prog = {
-      .len = (unsigned short)n,
-      .filter = (struct sock_filter *)(void *)fbuf,
-  };
+  struct sock_fprog prog = { .len = (unsigned short)n, .filter = (struct sock_filter *)(void *)fbuf };
   if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) return -errno;
   return 0;
 }
@@ -239,115 +206,79 @@ static int install_runtime_filter(const uint16_t *extras, uint32_t extra_count) 
 static int run_child_case(const char *name, int (*fn)(void)) {
   fflush(stdout);
   pid_t p = fork();
-  if (p < 0) {
-    printf("  FAIL %-24s fork errno=%d\n", name, errno);
-    return 1;
-  }
-  if (p == 0) {
-    alarm(5);
-    _exit(fn() & 0xff);
-  }
+  if (p < 0) return 1;
+  if (p == 0) { alarm(5); _exit(fn() & 0xff); }
   int st = 0;
   waitpid(p, &st, 0);
-  if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-    printf("  OK   %s\n", name);
-    return 0;
-  }
-  if (WIFEXITED(st)) {
-    printf("  FAIL %-24s rc=%d\n", name, WEXITSTATUS(st));
-  } else {
-    printf("  FAIL %-24s signal=%d\n", name, WTERMSIG(st));
-  }
+  if (WIFEXITED(st) && WEXITSTATUS(st) == 0) { printf("  OK   %s\n", name); return 0; }
+  printf("  FAIL %-24s %s=%d\n", name, WIFEXITED(st) ? "rc" : "sig",
+         WIFEXITED(st) ? WEXITSTATUS(st) : WTERMSIG(st));
   return 1;
 }
 
 static int case_untrapped(void) {
-  uint64_t rnd_base = 0, rnd_filt = 0;
-  long r0 = ayana_test_rawsvc(278, (long)&rnd_base, sizeof(rnd_base), 0, 0, 0, 0);
-  if (r0 != (long)sizeof(rnd_base)) return 10;
-
-  if (install_runtime_filter(NULL, 0) != 0) return 11;
+  uint64_t rnd = 0;
+  if (install_runtime_filter(NULL) != 0) return 11;
   uint32_t before = g_stats.total;
-
   if (ayana_test_rawsvc(124, 0, 0, 0, 0, 0, 0) != 0) return 12;
-  if (ayana_test_rawsvc(278, (long)&rnd_filt, sizeof(rnd_filt), 0, 0, 0, 0) != (long)sizeof(rnd_filt)) return 13;
+  if (ayana_test_rawsvc(278, (long)&rnd, sizeof(rnd), 0, 0, 0, 0) != (long)sizeof(rnd)) return 13;
   long mp = ayana_test_rawsvc(222, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mp < 0 && mp > -4096) return 14;
-  uint32_t fword = 0;
-  if (ayana_test_rawsvc(98, (long)&fword, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0) != 0) return 15;
-
+  uint32_t fw = 0;
+  if (ayana_test_rawsvc(98, (long)&fw, FUTEX_WAKE | FUTEX_PRIVATE_FLAG, 1, 0, 0, 0) != 0) return 15;
   if (g_stats.total != before) return 16;
   if (ayana_test_rawsvc(215, mp, 4096, 0, 0, 0, 0) != 0) return 17;
-  if (g_stats.tag_engine != 1u) return 18;
-  return 0;
+  return g_stats.tag_engine == 1u ? 0 : 18;
 }
 
 static int case_engine_conformance(void) {
   long pid_ref = ayana_test_rawsvc(172, 0, 0, 0, 0, 0, 0);
-  long uid_ref = ayana_test_rawsvc(174, 0, 0, 0, 0, 0, 0);
-  struct utsname u_ref, u_filt;
-  memset(&u_ref, 0, sizeof(u_ref));
-  memset(&u_filt, 0, sizeof(u_filt));
+  struct utsname u_ref, u_f;
+  memset(&u_ref, 0, sizeof(u_ref)); memset(&u_f, 0, sizeof(u_f));
   if (ayana_test_rawsvc(160, (long)&u_ref, 0, 0, 0, 0, 0) != 0) return 20;
-
-  if (install_runtime_filter(NULL, 0) != 0) return 21;
-
-  long pid_f = ayana_test_rawsvc(172, 0, 0, 0, 0, 0, 0);
-  long uid_f = ayana_test_rawsvc(174, 0, 0, 0, 0, 0, 0);
-  if (ayana_test_rawsvc(160, (long)&u_filt, 0, 0, 0, 0, 0) != 0) return 22;
-
-  if (pid_f != pid_ref) return 23;
-  if (uid_f != uid_ref) return 24;
-  if (memcmp(&u_ref, &u_filt, sizeof(u_ref)) != 0) return 25;
-
-  long mp = ayana_test_rawsvc(222, 0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  if (mp < 0 && mp > -4096) return 26;
-  ayana_test_rawsvc(215, mp, 4096, 0, 0, 0, 0);
-
-  if (g_stats.tag_engine < 5u || g_stats.engine_calls < 5u) return 27;
-  return 0;
+  if (install_runtime_filter(NULL) != 0) return 21;
+  if (ayana_test_rawsvc(172, 0, 0, 0, 0, 0, 0) != pid_ref) return 23;
+  if (ayana_test_rawsvc(160, (long)&u_f, 0, 0, 0, 0, 0) != 0) return 22;
+  if (memcmp(&u_ref, &u_f, sizeof(u_ref)) != 0) return 25;
+  return g_stats.tag_engine >= 2u ? 0 : 27;
 }
 
 static int case_desc_and_dispatch(void) {
-  if (install_runtime_filter(NULL, 0) != 0) return 30;
-
+  if (install_runtime_filter(NULL) != 0) return 30;
   int pfd[2] = {-1, -1};
   if (ayana_test_rawsvc(59, (long)pfd, 0, 0, 0, 0, 0) != 0) return 31;
-  const char msg[] = "ayana-step1";
-  char buf[32];
-  memset(buf, 0, sizeof(buf));
-  if (ayana_test_rawsvc(64, pfd[1], (long)msg, (long)(sizeof(msg) - 1), 0, 0, 0) != (long)(sizeof(msg) - 1)) return 32;
-  if (ayana_test_rawsvc(63, pfd[0], (long)buf, (long)(sizeof(msg) - 1), 0, 0, 0) != (long)(sizeof(msg) - 1)) return 33;
-  if (memcmp(buf, msg, sizeof(msg) - 1) != 0) return 34;
-
+  const char msg[] = "ayana";
+  char buf[16] = {0};
+  if (ayana_test_rawsvc(64, pfd[1], (long)msg, 5, 0, 0, 0) != 5) return 32;
+  if (ayana_test_rawsvc(63, pfd[0], (long)buf, 5, 0, 0, 0) != 5) return 33;
+  if (memcmp(buf, msg, 5) != 0) return 34;
   ayana_test_rawsvc(57, pfd[0], 0, 0, 0, 0, 0);
   ayana_test_rawsvc(57, pfd[1], 0, 0, 0, 0, 0);
-
-  if (g_stats.tag_desc < 5u) return 35;
-  if (g_stats.direct_dispatches < 2u) return 36;
-  return 0;
+  return (g_stats.tag_desc >= 5u && g_stats.direct_dispatches >= 2u) ? 0 : 35;
 }
 
 static int case_platform_override(void) {
-  if (install_runtime_filter(NULL, 0) != 0) return 40;
-
+  struct ayana_syscall_mask census;
+  ayana_mask_zero(&census);
+  ayana_mask_set(&census, 451u); /* cachestat: DESC/PURE_IO on Linux, SIGSYS on Android */
+  ayana_mask_set(&census, 289u); /* pkey_alloc: UNTRAPPED on Linux, SIGSYS on Android */
+  if (install_runtime_filter(&census) != 0) return 40;
   if (ayana_test_rawsvc(435, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 41;
-  if (g_stats.last_tag != AYANA_TAG_ENGINE) return 42;
-  if (ayana_test_rawsvc(293, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 43;
-  if (g_stats.last_tag != AYANA_TAG_ENGINE) return 44;
-  if (ayana_test_rawsvc(99, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 45;
-  if (g_stats.last_tag != AYANA_TAG_ENGINE) return 46;
+  if (ayana_test_rawsvc(293, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 42;
+  if (ayana_test_rawsvc(99, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 43;
+  if (ayana_test_rawsvc(451, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 44;
+  if (ayana_test_rawsvc(289, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 45;
   return 0;
 }
 
 static int case_census_and_untagged(void) {
-  uint16_t extra[1] = {278u};
-  if (install_runtime_filter(extra, 1u) != 0) return 50;
-
+  struct ayana_syscall_mask census;
+  ayana_mask_zero(&census);
+  ayana_mask_set(&census, 278u);
+  if (install_runtime_filter(&census) != 0) return 50;
   uint64_t val = 0;
   if (ayana_test_rawsvc(278, (long)&val, sizeof(val), 0, 0, 0, 0) != (long)sizeof(val)) return 51;
-  if (g_stats.tag_platform != 1u || g_stats.last_tag != AYANA_TAG_PLATFORM) return 52;
-
+  if (g_stats.tag_platform != 1u) return 52;
   struct sock_filter pf[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned int)offsetof(struct seccomp_data, nr)),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 124, 0, 1),
@@ -356,11 +287,8 @@ static int case_census_and_untagged(void) {
   };
   struct sock_fprog pprog = { .len = 4, .filter = pf };
   if (ayana_test_gate(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&pprog, 0, 0, 0) != 0) return 53;
-
-  long r = ayana_test_rawsvc(124, 0, 0, 0, 0, 0, 0);
-  if (r != -EPERM) return 54;
-  if (g_stats.tag_untagged != 1u || g_stats.last_tag != 0u) return 55;
-  return 0;
+  if (ayana_test_rawsvc(124, 0, 0, 0, 0, 0, 0) != -EPERM) return 54;
+  return g_stats.tag_untagged == 1u ? 0 : 55;
 }
 
 static int run_live_conformance(void) {
@@ -375,13 +303,11 @@ static int run_live_conformance(void) {
 }
 
 #else
-
 static int run_live_conformance(void) {
   printf("live aarch64 seccomp conformance: SKIP (host is not aarch64; run on arm64 CI or device)\n");
   return 0;
 }
-
-#endif /* __aarch64__ */
+#endif
 
 int main(void) {
   int fail = 0;

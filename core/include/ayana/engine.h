@@ -12,7 +12,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#ifndef AYANA_NO_SIGNAL_H
+#if !defined(AYANA_NO_SIGNAL_H) && \
+    (defined(_POSIX_C_SOURCE) || defined(_GNU_SOURCE) || defined(__ANDROID__))
 #include <signal.h>
 #else
 struct ayana_siginfo_opaque;
@@ -44,13 +45,18 @@ struct ayana_runtime_ops {
 struct ayana_thread {
   const struct ayana_runtime_ops *ops;
   struct ayana_header_page *header;
+  struct ayana_proc_public *pub_state;
+  const struct ayana_syscall_mask *platform_blocked;
   uint64_t *dispatch_table;
+  uint64_t window_base;
+  uint64_t window_size;
   uint32_t cond_flags;
   uint32_t tid_real;
   uint32_t tid_virt;
   uint32_t pid_real;
   uint32_t pid_virt;
   uint32_t page_size;
+  uint32_t lock_depth;
   void *engine_ctx;
 };
 

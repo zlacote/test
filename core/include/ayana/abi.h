@@ -14,11 +14,56 @@
 /* Fixed runtime address windows (execution-model 4.5). */
 #define AYANA_WINDOW_BASE_64     0x7f00000000ULL
 #define AYANA_WINDOW_SIZE_64     0x40000000ULL   /* 1 GB */
+#define AYANA_WINDOW_END_64      (AYANA_WINDOW_BASE_64 + AYANA_WINDOW_SIZE_64)
+
+/* Fixed sub-regions inside the 64-bit runtime window (all 64 KB aligned so
+ * they work identically on 4 KB and 16 KB page-size devices).
+ * Code/rodata/data sit in [0x7f00000000, 0x7f00800000) (< 8 MB). */
+#define AYANA_HEADER_OFFSET_64       0x00800000ULL  /* 0x7f00800000: header page */
+#define AYANA_PUBLIC_STATE_OFFSET_64 0x00804000ULL  /* 0x7f00804000: vm_readv state */
+#define AYANA_DISPATCH_OFFSET_64     0x00808000ULL  /* 0x7f00808000: own dispatch tbl */
+#define AYANA_DOORBELL_OFFSET_64     0x0080c000ULL  /* 0x7f0080c000: doorbell tbl */
+#define AYANA_ARENA_OFFSET_64        0x00900000ULL  /* 0x7f00900000: 128 MB heap */
+#define AYANA_ARENA_SIZE_64          0x08000000ULL
+#define AYANA_STACK_POOL_OFFSET_64   0x08900000ULL  /* 0x7f08900000: 256 KB-aligned */
+#define AYANA_STACK_POOL_SIZE_64     (AYANA_WINDOW_SIZE_64 - AYANA_STACK_POOL_OFFSET_64)
+
+#define AYANA_HEADER_ADDR_64         (AYANA_WINDOW_BASE_64 + AYANA_HEADER_OFFSET_64)
+#define AYANA_PUBLIC_STATE_ADDR_64   (AYANA_WINDOW_BASE_64 + AYANA_PUBLIC_STATE_OFFSET_64)
+#define AYANA_DISPATCH_ADDR_64       (AYANA_WINDOW_BASE_64 + AYANA_DISPATCH_OFFSET_64)
+#define AYANA_DOORBELL_ADDR_64       (AYANA_WINDOW_BASE_64 + AYANA_DOORBELL_OFFSET_64)
+#define AYANA_ARENA_ADDR_64          (AYANA_WINDOW_BASE_64 + AYANA_ARENA_OFFSET_64)
+#define AYANA_STACK_POOL_ADDR_64     (AYANA_WINDOW_BASE_64 + AYANA_STACK_POOL_OFFSET_64)
+
 #define AYANA_WINDOW_BASE_32     0xe0000000U
 #define AYANA_WINDOW_SIZE_32     0x04000000U     /* 64 MB */
 
 /* Maximum syscall table slots (power of two; 512 * 8 B = 4 KB page). */
 #define AYANA_MAX_SYSCALL_NR     512u
+#define AYANA_SYSCALL_MASK_WORDS (AYANA_MAX_SYSCALL_NR / 64u)
+
+/* Per-device bitmap of syscalls killed by the platform seccomp filter,
+ * populated by the platform census (execution-model principle 7, section 7). */
+struct ayana_syscall_mask {
+  uint64_t bits[AYANA_SYSCALL_MASK_WORDS];
+};
+
+static inline void ayana_mask_zero(struct ayana_syscall_mask *m) {
+  for (uint32_t i = 0; i < AYANA_SYSCALL_MASK_WORDS; i++) m->bits[i] = 0u;
+}
+
+static inline void ayana_mask_set(struct ayana_syscall_mask *m, uint32_t nr) {
+  if (nr < AYANA_MAX_SYSCALL_NR) m->bits[nr >> 6] |= (1ULL << (nr & 63u));
+}
+
+static inline void ayana_mask_clear(struct ayana_syscall_mask *m, uint32_t nr) {
+  if (nr < AYANA_MAX_SYSCALL_NR) m->bits[nr >> 6] &= ~(1ULL << (nr & 63u));
+}
+
+static inline int ayana_mask_test(const struct ayana_syscall_mask *m, uint32_t nr) {
+  if (!m || nr >= AYANA_MAX_SYSCALL_NR) return 0;
+  return (int)((m->bits[nr >> 6] >> (nr & 63u)) & 1ULL);
+}
 
 /* Seccomp trap tags carried in SECCOMP_RET_DATA (16 bits).
  * Untagged SIGSYS (data == 0 or outside AYANA_TAG_MASK) belongs to the
@@ -69,7 +114,29 @@ struct ayana_header_page {
   uint64_t disk_change_gen;    /* offset 0x80: last snapshot gen with disk mod */
 };
 
+/* Frequently-changing per-process state readable from outside via
+ * process_vm_readv without stopping the process (decision D8, section 4.5).
+ * Writers increment seq (odd while writing, even when consistent). */
+struct ayana_proc_public {
+  uint64_t seq;
+  uint64_t rlimit_nofile_cur;
+  uint64_t rlimit_nofile_max;
+  uint64_t sig_mask;
+  uint64_t sig_pending;
+  uint64_t sig_caught;
+  uint64_t sig_ignored;
+  uint64_t brk_base;
+  uint64_t brk_cur;
+  uint64_t disk_change_gen;
+  uint32_t dumpable;
+  uint32_t no_new_privs;
+  uint32_t seccomp_mode;
+  uint32_t seccomp_filters;
+};
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(struct ayana_syscall_mask) == 64, "syscall_mask size");
+_Static_assert((AYANA_STACK_POOL_ADDR_64 & 0x3ffffULL) == 0, "stack pool 256KB aligned");
 _Static_assert(offsetof(struct ayana_header_page, magic) == 0x00, "header magic offset");
 _Static_assert(offsetof(struct ayana_header_page, dispatch_table) == 0x08, "dispatch_table offset");
 _Static_assert(offsetof(struct ayana_header_page, own_dispatch_table) == 0x10, "own_dispatch_table offset");

@@ -33,26 +33,56 @@ PAGE="-Wl,-z,max-page-size=16384"
 "$CC" $TGT -static -nostdlib -fno-pie -ffreestanding -fno-stack-protector \
   -mno-outline-atomics -O2 $PAGE -Wl,--image-base=0x10000000 \
   -o "$OUT/libayanarun.so" launcher/ayana-run.c
-# Milestone 1, Step 1: generated tables, freestanding core objects + invariant check,
-# and the on-device verification binary (BPF simulator, dispatch, live seccomp).
+# Milestone 1: generated tables, freestanding core objects + invariant checks,
+# Step 1 verification binary, Step 2a fixed-address runtime (libayanart.so),
+# and Step 2a on-device payload (libayanastep2a.so).
 mkdir -p build/gen build/obj-arm64
 python3 tools/gen-syscalls.py --arch aarch64 --out-dir build/gen
+
 CORE_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Icore/include -Ibuild/gen"
-"$CC" $TGT $CORE_FS -c core/runtime/filter.c -o build/obj-arm64/filter.o
-"$CC" $TGT $CORE_FS -c core/runtime/dispatch.c -o build/obj-arm64/dispatch.o
-for obj in build/obj-arm64/filter.o build/obj-arm64/dispatch.o; do
-  undef=$("$NM" -u "$obj" | awk '$2 != "ayana_syscalls_aarch64"')
+CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load engine_min"
+CORE_OBJS=""
+for mod in $CORE_MODS; do
+  "$CC" $TGT $CORE_FS -c "core/runtime/${mod}.c" -o "build/obj-arm64/${mod}.o"
+  CORE_OBJS="$CORE_OBJS build/obj-arm64/${mod}.o"
+done
+"$CC" $TGT $CORE_FS -c core/runtime/main.c -o build/obj-arm64/main.o
+"$CC" $TGT -c core/runtime/start_aarch64.S -o build/obj-arm64/start_aarch64.o
+
+for obj in $CORE_OBJS build/obj-arm64/main.o; do
+  undef=$("$NM" -u "$obj" | awk '$2 !~ /^ayana_/ && $2 != "memcpy" && $2 != "memmove" && $2 != "memset"')
   if [ -n "$undef" ]; then
     echo "ERROR: external symbols in $obj:"
     echo "$undef"
     exit 1
   fi
 done
-echo "arm64 core invariants OK: 0 external symbols, stack frames <= 512 B"
+echo "arm64 core object invariants OK: 0 external symbols, stack frames <= 512 B"
+
+# Step 1 verification binary (BPF simulator, dispatch, live seccomp).
 "$CC" $TGT -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror $PAGE \
   -DAYANA_STEP1_ALL_IN_ONE -Icore/include -Ibuild/gen \
   -o "$OUT/libayanastep1.so" \
   tests/host/test_conformance.c tests/host/test_bpf_sim.c tests/host/test_dispatch.c \
   build/obj-arm64/filter.o build/obj-arm64/dispatch.o
+
+# Step 2a freestanding fixed-address runtime binary at 0x7f00000000 (1 GB window).
+"$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
+  -mno-outline-atomics -mbranch-protection=bti -O2 $PAGE \
+  -Wl,--image-base=0x7f00000000 \
+  -o "$OUT/libayanart.so" \
+  build/obj-arm64/start_aarch64.o build/obj-arm64/main.o $CORE_OBJS
+undef_rt=$("$NM" -u "$OUT/libayanart.so" || true)
+if [ -n "$undef_rt" ]; then
+  echo "ERROR: undefined symbols in final libayanart.so:"
+  echo "$undef_rt"
+  exit 1
+fi
+echo "libayanart.so built cleanly: 0 undefined symbols"
+
+# Step 2a on-device static payload executed inside libayanart.so.
+"$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
+  -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
+  -o "$OUT/libayanastep2a.so" tests/host/test_step2a_device.c
 
 file "$OUT"/* || true

@@ -10,6 +10,8 @@ TRUE32="$LIB/libayanatrue32.so"
 HIGH="$LIB/libayanahigh.so"
 LAYOUT32="$LIB/libayanalayout32.so"
 STEP1="$LIB/libayanastep1.so"
+RT="$LIB/libayanart.so"
+STEP2A="$LIB/libayanastep2a.so"
 LD="$R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 LP="$R/usr/lib/aarch64-linux-gnu"
 # The lib dir path contains "=" (/data/app/~~xxx==/...), which env(1) would
@@ -18,7 +20,7 @@ LP="$R/usr/lib/aarch64-linux-gnu"
 RUNL="$HOME/ayana-run"
 ln -sf "$RUN" "$RUNL"
 AYANA_ENGINE_CHILD_PIDFILE="$HOME/engine-child.pid"
-export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
+export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -37,14 +39,19 @@ BF="$BENV"' "$RUNL" --root "$R" --fakeroot /lib/ld-linux-aarch64.so.1 /usr/bin/b
 BT="$BENV"' AYANA_TRACE=1 "$RUNL" --root "$R" /lib/ld-linux-aarch64.so.1 /usr/bin/bash -c'
 
 sec "0. foundation (engine design checks)"
-mkdir -p "$TMPDIR/found"
-run '"$FOUND" "$TMPDIR/found"' 400
+mkdir -p "$HOME/found"
+run '"$FOUND" "$HOME/found"' 400
 run 'getprop ro.product.cpu.abilist32; "$TRUE32"; echo "32-bit program rc=$?"'
 run 'n=0; i=0; while [ $i -lt 20 ]; do "$HIGH" >/dev/null && n=$((n+1)); i=$((i+1)); done; "$HIGH"; echo "fixed-address runs ok: $n of 20"'
 run '"$LAYOUT32"'
 
 sec "0b. milestone 1 step 1 (boundary, table, BPF, dispatch)"
 run '"$STEP1"' 80
+
+sec "0c. milestone 1 step 2a (runtime base, 1GB window, uaccess, brk, nofile, ELF)"
+run '"$RT" --census 289,290,292,451 "$STEP2A"' 40
+run '"$RT" "$LD" --library-path "$LP" "$R/usr/bin/true"; echo "rt debian true rc=$?"'
+run '"$RT" "$LD" --library-path "$LP" "$R/usr/bin/uname" -a'
 
 sec "1. app sandbox"
 run 'id; cat /proc/self/attr/current; echo'
