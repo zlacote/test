@@ -1073,8 +1073,13 @@ mappings. Probe Q reported "refused" for switching the keys off; that was a bug 
 the probe (its signing step never ran), found while answering the sixth
 outside review, which had suspected a different bug in the call and also
 claimed that some new phones refuse this call outright (not verified).
-Probe R repeats the test. Snapshots are offered only on devices where
-switching the keys off works; containers without snapshots keep them.
+Probe R repeated the test: on the reference device switching the keys
+off works and a pointer signed with them off is valid in a new exec. The
+review's claim about new phones refusing the call was searched for and
+not found; the kernel's source refuses it only without pointer
+authentication or in a 32-bit thread. Snapshots are offered only on
+devices where switching the keys off works (the census checks it);
+containers without snapshots keep them.
 *Rejected:* reading and setting keys with ptrace - not
 available; keeping the keys and restarting every process at restore -
 snapshots would be useless on current phones; switching keys off only
@@ -1311,4 +1316,13 @@ for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
   that may need kernel help to restore). Against removal: the decisive
   obstacle so far came from a probe bug, every other one has a measured
   answer, and the layer is separable (E1), so the foundation (steps 1-9)
-  is the same either way. Asked of the author.
+  is the same either way. Checked against the review's "already on new
+  phones": memory tagging exists on Pixel 8 and later, but Android keeps
+  it off unless an app asks for it in its manifest (Ayana does not), and
+  a Linux program that enables it for itself can have its tags saved
+  and restored through ptrace, which needs no checkpoint kernel; shadow
+  stacks (GCS) entered Linux in 6.13, are enabled by a program for
+  itself, and their content can be written back by a program that
+  enables writing; Android's own return protection is a software shadow
+  stack inside Android's code, not in Linux programs. Asked of the
+  author.

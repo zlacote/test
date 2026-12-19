@@ -1713,10 +1713,11 @@ debugger.
     used: the runtime switches them off at every exec before the program
     starts (`PR_PAC_SET_ENABLED_KEYS`; the kernel switches them on again at
     each exec), and the signing instructions then leave addresses
-    unchanged. Device probe R checks this; probe Q's first answer
-    ("refused") came from a bug in the probe, whose signing step never
-    ran. Where the kernel refuses, snapshots are not offered on that
-    device. The container's CPU accordingly has no
+    unchanged. Verified on the device (probe R, after a bug in probe Q
+    was fixed): switching the keys off is accepted, a pointer signed with
+    them off stays unchanged, and it is valid in a new exec. The kernel
+    refuses the call only on a CPU without pointer authentication or for
+    a 32-bit thread (its source), where there is nothing to switch off. The container's CPU accordingly has no
     pointer authentication: the capability bits in the auxiliary vector,
     `/proc/cpuinfo` and the `PR_PAC_*` requests say so, as on any arm64 CPU
     without it, where Debian's code runs the same way. The one place the
@@ -1926,6 +1927,15 @@ cannot be seized, read or have a descriptor taken even by its parent, so
 the virtual flag (3.2) is required; syscall user dispatch is absent
 (EINVAL); a stub with an indirect call to the gate costs nothing
 measurable (199 ns direct, 180 ns through the stub: within noise).
+
+Sixth review, verified on the device (probe R): pointer-authentication
+keys switched off at exec leave signed pointers unchanged and valid in a
+new exec; another thread's syscall and user address are readable from
+`/proc/self/task/<tid>/syscall` without stopping it ("running" while it
+runs); a pipe and a deleted file reopen through `/proc/self/fd/N`; a
+socket's cookie is the same on a copy and differs between the two ends;
+1000 descriptors parked in a socket queue (250 per message) come back;
+one word written into another process's memory is seen by it.
 
 Fifth review, verified in CI on Debian 13's libc (glibc 2.41): `read`,
 `openat`, `close` and `ppoll` contain no syscall instruction of their own
