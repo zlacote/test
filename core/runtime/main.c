@@ -294,6 +294,11 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   }
   uc->uc_mcontext.regs[0] = (uint64_t)ret;
 
+  /* Sync real kernel mask on SIGSYS return so rt_sigreturn honours
+   * rt_sigprocmask updates instead of restoring the pre-syscall uc_sigmask. */
+  uint64_t real_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
+  ayana_memcpy(&uc->uc_sigmask, &real_mask, sizeof(real_mask));
+
   /* 3. Single-load exit work check for deferred asynchronous signals (4.4, B27). */
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
   if (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
@@ -345,6 +350,10 @@ static __attribute__((noinline)) void rt_install_signals_and_seccomp(struct ayan
   if (ayana_gate(NR_RT_SIGACTION, AYANA_SIGSYS, (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0) {
     rt_die("SIGSYS handler install failed");
   }
+  uint64_t init_mask = 0ULL;
+  ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, 0, (long)(uintptr_t)&init_mask, 8, 0, 0);
+  slot0->sig.virt_mask = init_mask & ~AYANA_SIG_UNCATCHABLE_MASK;
+
   uint64_t unblock = AYANA_SIG_PROTECTED_MASK;
   ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_UNBLOCK, (long)(uintptr_t)&unblock, 0, 8, 0, 0);
 
