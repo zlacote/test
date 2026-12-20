@@ -49,7 +49,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
     }
   }
 
-  /* 2. Lazily carve a fresh slot and establish its 3 guard pages (PROT_NONE). */
+  /* 2. Lazily carve a fresh slot and establish its 2 guard pages (PROT_NONE). */
   uint32_t idx = __atomic_load_n(&sp->carved, __ATOMIC_RELAXED);
   for (;;) {
     if (idx >= sp->capacity) return NULL;
@@ -63,8 +63,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
   if (sp->mprotect_cb) {
     /* PROT_NONE == 0 on Linux. */
     if (sp->mprotect_cb((void *)(uintptr_t)sbase, AYANA_SLOT_GUARD_SIZE, 0) != 0 ||
-        sp->mprotect_cb((void *)(uintptr_t)(sbase + AYANA_SLOT_GUARD2_OFF), AYANA_SLOT_GUARD_SIZE, 0) != 0 ||
-        sp->mprotect_cb((void *)(uintptr_t)(sbase + AYANA_SLOT_GUARD3_OFF), AYANA_SLOT_GUARD_SIZE, 0) != 0) {
+        sp->mprotect_cb((void *)(uintptr_t)(sbase + AYANA_SLOT_GUARD2_OFF), AYANA_SLOT_GUARD_SIZE, 0) != 0) {
       return NULL;
     }
   }
@@ -77,7 +76,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
   slot->slot_base = sbase;
   slot->alt_stack_base = sbase + AYANA_SLOT_ALT_OFF;
   slot->alt_stack_size = AYANA_SLOT_ALT_SIZE;
-  slot->rt_stack_top = (sbase + AYANA_SLOT_RT_OFF + AYANA_SLOT_RT_SIZE) & ~15ULL;
+  slot->rt_stack_top = (sbase + AYANA_SLOT_ALT_OFF + AYANA_SLOT_ALT_SIZE) & ~15ULL;
   ayana_arena_init(&slot->arena, sp->alloc_pool);
   __atomic_store_n(&slot->in_use, 1u, __ATOMIC_RELEASE);
   return slot;

@@ -1,11 +1,13 @@
 /*
  * Host unit tests for Milestone 1, Step 2a runtime core modules:
  *   1. Guarded user memory copy (real SIGSEGV -> -EFAULT recovery on x86_64)
- *   2. Engine allocator (per-thread arena, reuse, cache lock + post-fork drop)
- *   3. Lock-free stack pool (256 KB slots, O(1) slot_from_sp, PROT_NONE guards)
- *   4. Virtual RLIMIT_NOFILE & reserved descriptor policy
- *   5. Virtual brk emulation (grow, shrink, zero-on-regrow, window protection)
- *   6. Freestanding ELF64 loader (synthetic ET_DYN loaded from memfd + stack)
+ *   2. Nested SIGSEGV inside an SA_ONSTACK signal handler on ayana_stack_pool
+ *      (regression test ensuring on_sig_stack(sp) prevents frame clobbering)
+ *   3. Engine allocator (per-thread arena, reuse, cache lock + post-fork drop)
+ *   4. Lock-free stack pool (256 KB slots, O(1) slot_from_sp, PROT_NONE guards)
+ *   5. Virtual RLIMIT_NOFILE & reserved descriptor policy
+ *   6. Virtual brk emulation (grow, shrink, zero-on-regrow, window protection)
+ *   7. Freestanding ELF64 loader (synthetic ET_DYN loaded from memfd + stack)
  */
 #define _GNU_SOURCE
 #include <elf.h>
@@ -50,6 +52,12 @@ static long host_mprotect(void *addr, uint64_t len, int prot) {
 }
 
 #if defined(__x86_64__)
+static volatile long g_nested_rc = 0;
+static volatile int g_nested_hits = 0;
+static struct ayana_stack_pool *g_nested_sp = NULL;
+static struct ayana_thread_slot *g_nested_expected_slot = NULL;
+static volatile int g_nested_slot_ok = 0;
+
 static void host_segv_handler(int sig, siginfo_t *si, void *uctx_v) {
   (void)sig; (void)si;
   ucontext_t *uc = (ucontext_t *)uctx_v;
@@ -61,11 +69,22 @@ static void host_segv_handler(int sig, siginfo_t *si, void *uctx_v) {
   _exit(99);
 }
 
-static void test_uaccess(void) {
-  struct sigaction sa, old_segv, old_bus;
+static void host_outer_sig_handler(int sig, siginfo_t *si, void *uctx_v) {
+  (void)sig; (void)si; (void)uctx_v;
+  int local_anchor = 0;
+  struct ayana_thread_slot *found = ayana_stacks_from_sp(g_nested_sp, (uint64_t)(uintptr_t)&local_anchor);
+  g_nested_slot_ok = (found == g_nested_expected_slot);
+  char tmp[16];
+  /* Trigger nested SIGSEGV with SA_ONSTACK while already inside SA_ONSTACK handler. */
+  g_nested_rc = ayana_uaccess_copy_from_user(tmp, NULL, sizeof(tmp));
+  g_nested_hits++;
+}
+
+static void test_uaccess_and_nested_altstack(void) {
+  struct sigaction sa, old_segv, old_bus, old_usr1;
   memset(&sa, 0, sizeof(sa));
   sa.sa_sigaction = host_segv_handler;
-  sa.sa_flags = SA_SIGINFO;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
   sigaction(SIGSEGV, &sa, &old_segv);
   sigaction(SIGBUS, &sa, &old_bus);
 
@@ -73,7 +92,6 @@ static void test_uaccess(void) {
   char dst[32] = {0};
   check("uaccess valid copy_from", ayana_uaccess_copy_from_user(dst, src, sizeof(src)) == 0);
   check("uaccess valid bytes", memcmp(dst, src, sizeof(src)) == 0);
-
   check("uaccess NULL src -> -EFAULT", ayana_uaccess_copy_from_user(dst, NULL, 16) == -EFAULT);
   check("uaccess NULL dst -> -EFAULT", ayana_uaccess_copy_to_user(NULL, src, 16) == -EFAULT);
   check("uaccess zero len OK", ayana_uaccess_copy_from_user(NULL, NULL, 0) == 0);
@@ -87,11 +105,50 @@ static void test_uaccess(void) {
   check("uaccess str PROT_NONE -> -EFAULT", ayana_uaccess_copy_str_from_user(dst, (const char *)no_access, 16) == -EFAULT);
   munmap(no_access, 4096);
 
+  /* Regression test: nested SIGSEGV inside an SA_ONSTACK handler on a 128 KB
+   * ayana_stack_pool slot must NOT overwrite the outer signal frame or loop. */
+  size_t raw_sz = 4u << 20;
+  void *raw = mmap(NULL, raw_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  uint64_t base = ayana_align_up((uint64_t)(uintptr_t)raw, AYANA_SLOT_STRIDE);
+  struct ayana_alloc_pool apool;
+  ayana_alloc_pool_init(&apool, (void *)(uintptr_t)(base + (1u << 20)), 1u << 20);
+  struct ayana_stack_pool sp;
+  check("nested stacks init", ayana_stacks_init(&sp, base, 1u << 20, host_mprotect, &apool) == 0);
+  struct ayana_thread_slot *s0 = ayana_stacks_alloc(&sp);
+  check("nested slot alloc", s0 != NULL);
+
+  stack_t ss, old_ss;
+  ss.ss_sp = (void *)(uintptr_t)s0->alt_stack_base;
+  ss.ss_flags = 0;
+  ss.ss_size = (size_t)s0->alt_stack_size;
+  check("nested sigaltstack", sigaltstack(&ss, &old_ss) == 0);
+
+  g_nested_sp = &sp;
+  g_nested_expected_slot = s0;
+  g_nested_hits = 0;
+  g_nested_rc = 0;
+  g_nested_slot_ok = 0;
+
+  struct sigaction sa_usr1;
+  memset(&sa_usr1, 0, sizeof(sa_usr1));
+  sa_usr1.sa_sigaction = host_outer_sig_handler;
+  sa_usr1.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+  sigaction(SIGUSR1, &sa_usr1, &old_usr1);
+
+  raise(SIGUSR1);
+  check("nested SIGSEGV returned -EFAULT", g_nested_rc == -EFAULT);
+  check("nested outer handler ran exactly once", g_nested_hits == 1);
+  check("nested slot_from_sp matched s0", g_nested_slot_ok == 1);
+
+  sigaction(SIGUSR1, &old_usr1, NULL);
+  sigaltstack(&old_ss, NULL);
+  munmap(raw, raw_sz);
+
   sigaction(SIGSEGV, &old_segv, NULL);
   sigaction(SIGBUS, &old_bus, NULL);
 }
 #else
-static void test_uaccess(void) {}
+static void test_uaccess_and_nested_altstack(void) {}
 #endif
 
 static void test_alloc(void) {
@@ -122,7 +179,6 @@ static void test_alloc(void) {
   ayana_cache_free(&ca, 100, &lock_depth, c1, 128);
   check("cache free depth 0", lock_depth == 0);
 
-  /* Simulate fork while another thread (tid 200) held the cache lock (G15). */
   ca.lock = 1u;
   ca.owner_tid = 200u;
   ayana_cache_post_fork(&ca, 100u);
@@ -134,7 +190,6 @@ static void test_alloc(void) {
 }
 
 static void test_stacks(void) {
-  /* Reserve 4 MB so we can align a 2 MB sub-region to 256 KB. */
   size_t raw_sz = 4u << 20;
   void *raw = mmap(NULL, raw_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   check("stacks raw mmap", raw != MAP_FAILED);
@@ -150,16 +205,15 @@ static void test_stacks(void) {
   struct ayana_thread_slot *s0 = ayana_stacks_alloc(&sp);
   struct ayana_thread_slot *s1 = ayana_stacks_alloc(&sp);
   check("stacks alloc s0, s1", s0 && s1 && s0 != s1);
+  check("stacks 128KB alt_stack", s0->alt_stack_size == AYANA_SLOT_ALT_SIZE && AYANA_SLOT_ALT_SIZE == 0x20000ULL);
   check("slot_from_sp alt", ayana_stacks_from_sp(&sp, s0->alt_stack_base + 1024) == s0);
   check("slot_from_sp rt",  ayana_stacks_from_sp(&sp, s1->rt_stack_top - 64) == s1);
   check("slot_from_sp out", ayana_stacks_from_sp(&sp, base - 4096) == NULL);
 
-  /* Free s0 and verify reuse without carving a 3rd slot. */
   ayana_stacks_free(&sp, s0);
   struct ayana_thread_slot *s0_again = ayana_stacks_alloc(&sp);
   check("stacks lock-free reuse", s0_again == s0 && sp.carved == 2u);
 
-  /* Post-fork keeps only s0_again, reclaiming s1. */
   ayana_stacks_post_fork(&sp, s0_again);
   check("post_fork s1 reclaimed", s1->in_use == 0u && s0_again->in_use == 1u);
 
@@ -194,13 +248,11 @@ static void test_fd_policy(void) {
 }
 
 static void test_brk(void) {
-  /* Reserve a 256 KB hole and unmap it so brk has clean virgin address space. */
   void *hole = mmap(NULL, 256 * 1024, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   check("brk hole", hole != MAP_FAILED);
   uint64_t base = (uint64_t)(uintptr_t)hole;
   munmap(hole, 256 * 1024);
 
-  /* Pretend runtime window starts at base + 64 KB. */
   struct ayana_brk_state b;
   ayana_brk_init(&b, base, 4096u, base + 65536u, 65536u);
   check("brk(0) == base", ayana_brk_set(&b, 0, host_gate, __NR_mmap, __NR_munmap) == base);
@@ -209,23 +261,19 @@ static void test_brk(void) {
   check("brk grow 5000", g1 == base + 5000u && b.mapped_end == base + 8192u);
   memset((void *)(uintptr_t)base, 0x5a, 5000u);
 
-  /* Shrink to base + 1000: second page unmapped, [1000..4096) zeroed. */
   uint64_t s1 = ayana_brk_set(&b, base + 1000u, host_gate, __NR_mmap, __NR_munmap);
   check("brk shrink 1000", s1 == base + 1000u && b.mapped_end == base + 4096u);
   uint64_t g2 = ayana_brk_set(&b, base + 3000u, host_gate, __NR_mmap, __NR_munmap);
   check("brk regrow zeroed", g2 == base + 3000u && ((uint8_t *)(uintptr_t)base)[1500] == 0);
 
-  /* Attempt to grow into runtime window -> must fail and return unchanged cur. */
   uint64_t fail_w = ayana_brk_set(&b, base + 70000u, host_gate, __NR_mmap, __NR_munmap);
   check("brk rejects window overlap", fail_w == base + 3000u);
 
-  /* Clean up brk mapping. */
   ayana_brk_set(&b, base, host_gate, __NR_mmap, __NR_munmap);
   check("brk reset to base", b.mapped_end == base);
 }
 
 static void test_elf_load(void) {
-  /* Build a tiny valid ET_DYN ELF64 file in memory via memfd_create. */
   int fd = (int)syscall(__NR_memfd_create, "ayana-elf-test", 0);
   check("elf memfd", fd >= 0);
 
@@ -246,22 +294,10 @@ static void test_elf_load(void) {
   eh->e_phnum = 2;
 
   Elf64_Phdr *ph = (Elf64_Phdr *)(img + sizeof(Elf64_Ehdr));
-  /* Segment 0: RO headers + code */
-  ph[0].p_type = PT_LOAD;
-  ph[0].p_flags = PF_R;
-  ph[0].p_offset = 0;
-  ph[0].p_vaddr = 0;
-  ph[0].p_filesz = 4096;
-  ph[0].p_memsz = 4096;
-  ph[0].p_align = 4096;
-  /* Segment 1: RW data + 1 page BSS */
-  ph[1].p_type = PT_LOAD;
-  ph[1].p_flags = PF_R | PF_W;
-  ph[1].p_offset = 4096;
-  ph[1].p_vaddr = 4096;
-  ph[1].p_filesz = 128;
-  ph[1].p_memsz = 8192;
-  ph[1].p_align = 4096;
+  ph[0].p_type = PT_LOAD; ph[0].p_flags = PF_R; ph[0].p_offset = 0; ph[0].p_vaddr = 0;
+  ph[0].p_filesz = 4096; ph[0].p_memsz = 4096; ph[0].p_align = 4096;
+  ph[1].p_type = PT_LOAD; ph[1].p_flags = PF_R | PF_W; ph[1].p_offset = 4096; ph[1].p_vaddr = 4096;
+  ph[1].p_filesz = 128; ph[1].p_memsz = 8192; ph[1].p_align = 4096;
   memcpy(img + 4096, "AYANA_DATA", 10);
 
   check("elf write", write(fd, img, sizeof(img)) == (ssize_t)sizeof(img));
@@ -297,7 +333,7 @@ static void test_elf_load(void) {
 }
 
 int main(void) {
-  test_uaccess();
+  test_uaccess_and_nested_altstack();
   test_alloc();
   test_stacks();
   test_fd_policy();

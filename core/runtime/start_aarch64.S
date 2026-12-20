@@ -5,7 +5,10 @@
  *   - _start entry into ayana_rt_main(orig_sp)
  *   - ayana_gate: the sole syscall instruction allowed by our seccomp filter
  *   - ayana_uaccess_*: guarded copy_from_user / copy_to_user / copy_str
- *   - ayana_sigsys_entry: switches from thread alt stack to runtime stack (O(1))
+ *   - ayana_sigsys_entry: identifies thread slot in O(1) on the 128 KB
+ *     registered signal/runtime stack (keeping on_sig_stack(sp) true so
+ *     nested SIGSEGV/SIGBUS/async signals push below sp, never clobbering
+ *     the outer SIGSYS rt_sigframe)
  *   - ayana_jump_to_program: clean register handoff to loaded ELF
  *
  * Built with BTI landing pads (hint #34 = bti c) and GNU BTI property note,
@@ -108,38 +111,24 @@ ayana_uaccess_copy_str_from_user:
 ayana_uaccess_end:
 
 ayana_uaccess_fault:
+  hint #38                /* bti jc */
   mov x0, #-14            /* -EFAULT */
   ret
 
 /*
  * SIGSYS entry trampoline (section 4.3):
- * Runs on the thread's 256 KB-aligned alternate signal stack; switches to the
- * thread's 64 KB runtime stack (slot_base + 0x28000) unless already on it
- * (nested trap), passing slot pointer (slot_base + 0x2c000) in x3.
+ * Runs directly on the thread's 128 KB registered signal/runtime stack
+ * ([slot_base + 0x04000, slot_base + 0x24000)). Computes the thread slot
+ * metadata pointer at slot_base + 0x28000 (AYANA_SLOT_META_OFF) in x3.
  */
 .balign 16
 .globl ayana_sigsys_entry
 .type ayana_sigsys_entry, %function
 ayana_sigsys_entry:
-  hint #34                /* bti c */
+  hint #34                    /* bti c */
   mov x9, sp
-  bic x10, x9, #0x3ffff   /* x10 = 256 KB-aligned slot_base */
-  sub x11, x9, x10        /* x11 = offset inside slot */
-  add x3, x10, #0x2c, lsl #12  /* x3 = struct ayana_thread_slot * */
-  cmp x11, #0x18, lsl #12      /* offset >= AYANA_SLOT_RT_OFF? */
-  b.hs 1f
-  /* On alt stack: switch to top of runtime stack. */
-  add x12, x10, #0x28, lsl #12
-  sub x12, x12, #32
-  stp x29, x30, [x12]
-  str x9, [x12, #16]
-  mov sp, x12
-  bl ayana_sigsys_c
-  ldr x9, [sp, #16]
-  ldp x29, x30, [sp]
-  mov sp, x9
-  ret
-1:
+  bic x10, x9, #0x3ffff       /* x10 = 256 KB-aligned slot_base */
+  add x3, x10, #0x28, lsl #12 /* x3 = struct ayana_thread_slot * */
   stp x29, x30, [sp, #-16]!
   bl ayana_sigsys_c
   ldp x29, x30, [sp], #16

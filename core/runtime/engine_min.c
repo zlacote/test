@@ -24,27 +24,28 @@
 #include "ayana/util.h"
 
 /* Linux aarch64 syscall numbers used inside the Step 2a core engine. */
-#define NR_DUP           23
-#define NR_DUP3          24
-#define NR_FCNTL         25
-#define NR_CLOSE         57
-#define NR_PIPE2         59
-#define NR_SET_ROBUST    99
-#define NR_RT_SIGACTION  134
+#define NR_DUP            23
+#define NR_DUP3           24
+#define NR_FCNTL          25
+#define NR_CLOSE          57
+#define NR_PIPE2          59
+#define NR_UTIMENSAT      88
+#define NR_SET_ROBUST     99
+#define NR_RT_SIGACTION   134
 #define NR_RT_SIGPROCMASK 135
-#define NR_UNAME         160
-#define NR_GETRLIMIT     163
-#define NR_SETRLIMIT     164
-#define NR_SOCKETPAIR    199
-#define NR_BRK           214
-#define NR_MUNMAP        215
-#define NR_MREMAP        216
-#define NR_MMAP          222
-#define NR_MPROTECT      226
-#define NR_MADVISE       233
-#define NR_PRLIMIT64     261
-#define NR_PKEY_MPROTECT 288
-#define NR_CLOSE_RANGE   436
+#define NR_UNAME          160
+#define NR_GETRLIMIT      163
+#define NR_SETRLIMIT      164
+#define NR_SOCKETPAIR     199
+#define NR_BRK            214
+#define NR_MUNMAP         215
+#define NR_MREMAP         216
+#define NR_MMAP           222
+#define NR_MPROTECT       226
+#define NR_MADVISE        233
+#define NR_PRLIMIT64      261
+#define NR_PKEY_MPROTECT  288
+#define NR_CLOSE_RANGE    436
 
 #define E_PERM    1
 #define E_BADF    9
@@ -54,8 +55,8 @@
 #define E_MFILE   24
 #define E_NOSYS   38
 
-#define RLIMIT_NOFILE_NUM  7
-#define F_DUPFD_CMD        0
+#define RLIMIT_NOFILE_NUM   7
+#define F_DUPFD_CMD         0
 #define F_DUPFD_CLOEXEC_CMD 1030
 
 #define MAP_FIXED_BIT           0x10UL
@@ -80,7 +81,6 @@ struct ayana_ksigaction {
   uint64_t mask;
 };
 
-/* Engine-private per-process context allocated in the runtime window. */
 struct ayana_min_ctx {
   struct ayana_brk_state brk;
   struct ayana_fd_policy fd_policy;
@@ -115,7 +115,6 @@ static void sync_public_state(struct ayana_thread *t, struct ayana_min_ctx *ctx)
   }
 }
 
-/* Helper exposed to main.c to bind Step 2a engine context after ELF load. */
 void ayana_min_engine_setup(struct ayana_thread *t,
                             struct ayana_alloc_pool *pool,
                             struct ayana_arena *arena,
@@ -142,28 +141,27 @@ void ayana_engine_init(struct ayana_thread *t, int token_fd) {
 }
 
 void ayana_engine_signal(struct ayana_thread *t, int sig, siginfo_t *si, void *uctx) {
-  (void)t;
-  (void)sig;
-  (void)si;
-  (void)uctx;
+  (void)t; (void)sig; (void)si; (void)uctx;
 }
 
 long ayana_engine_restore(struct ayana_thread *t, int reader_fd) {
-  (void)t;
-  (void)reader_fd;
+  (void)t; (void)reader_fd;
   return -E_NOSYS;
 }
 
-static long validate_path_args(struct ayana_thread *t, const struct ayana_syscall_desc *d,
+static long validate_path_args(struct ayana_thread *t, long nr,
+                               const struct ayana_syscall_desc *d,
                                const long args[6]) {
   char probe[256];
   for (int i = 0; i < 2; i++) {
     int p = d->path_arg[i];
     if (p < 0) continue;
     const char *user_p = (const char *)(uintptr_t)args[p];
-    if (!user_p) return -E_FAULT;
-    /* Probe first 256 bytes via guarded copy; -ENAMETOOLONG here just means
-     * the string is valid and longer than 255 bytes (kernel enforces PATH_MAX). */
+    if (!user_p) {
+      /* utimensat(fd, NULL, times, 0) is valid Linux futimens(). */
+      if (nr == NR_UTIMENSAT) continue;
+      return -E_FAULT;
+    }
     long r = t->ops->copy_str_from_user(probe, user_p, sizeof(probe));
     if (r == -E_FAULT) return -E_FAULT;
   }
@@ -191,7 +189,6 @@ static long handle_rlimit(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     }
     return t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
   }
-  /* prlimit64(pid, resource, new_limit, old_limit) */
   if ((args[0] == 0 || (uint32_t)args[0] == t->pid_virt) && args[1] == RLIMIT_NOFILE_NUM) {
     struct ayana_rlimit64 old_rl = {ctx->fd_policy.virt_cur, ctx->fd_policy.virt_max};
     struct ayana_rlimit64 new_rl;
@@ -220,7 +217,6 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
 
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
 
-  /* 1. Platform-blocked census bitmap: never call gate for a platform-killed syscall. */
   if (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR &&
       t->platform_blocked && ayana_mask_test(t->platform_blocked, (uint32_t)nr)) {
     return -E_NOSYS;
@@ -231,29 +227,24 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
           ? &ayana_syscalls_aarch64[nr]
           : NULL;
 
-  /* 2. Lock-discipline assertion before any potentially blocking syscall (section 5). */
   if (d && (d->flags & AYANA_SCF_BLOCK) && t->lock_depth != 0u) {
     if (ctx) ctx->lock_violation_count++;
     return -E_INVAL;
   }
 
-  /* 3. Platform-fallback syscalls returning -ENOSYS. */
   if (d && (d->flags & AYANA_SCF_ENOSYS)) return -E_NOSYS;
   if (nr == NR_SET_ROBUST) return -E_NOSYS;
 
-  /* 4. Virtual brk (B25). */
   if (nr == NR_BRK && ctx) {
     uint64_t r = ayana_brk_set(&ctx->brk, (uint64_t)args[0], t->ops->gate, NR_MMAP, NR_MUNMAP);
     sync_public_state(t, ctx);
     return (long)r;
   }
 
-  /* 5. Virtual RLIMIT_NOFILE (B23). */
   if ((nr == NR_GETRLIMIT || nr == NR_SETRLIMIT || nr == NR_PRLIMIT64) && ctx) {
     return handle_rlimit(t, ctx, nr, args);
   }
 
-  /* 6. Guarded copy on uname (verifies copy_to_user -> -EFAULT). */
   if (nr == NR_UNAME && ctx && ctx->main_arena) {
     void *ubuf = ayana_arena_alloc(ctx->main_arena, 512u);
     if (!ubuf) return -E_NOMEM;
@@ -266,7 +257,6 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     return r;
   }
 
-  /* 7. Runtime window protection on explicit-address memory syscalls (4.5, 10). */
   if (t->window_size != 0u) {
     if (nr == NR_MMAP) {
       uint64_t fl = (uint64_t)args[3];
@@ -289,7 +279,6 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     }
   }
 
-  /* 8. Reserved descriptors & virtual RLIMIT_NOFILE enforcement (B13, B23). */
   if (ctx) {
     if (nr == NR_CLOSE) {
       if (ayana_fd_is_reserved(&ctx->fd_policy, args[0])) return -E_BADF;
@@ -327,7 +316,6 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     }
   }
 
-  /* 9. Minimal signal guard for Step 2a (replaced by full signal virt in Step 2b). */
   if (nr == NR_RT_SIGPROCMASK) {
     uint64_t protect = (1ULL << (SIGSYS_NUM - 1)) | (1ULL << (SIGSEGV_NUM - 1)) | (1ULL << (SIGBUS_NUM - 1));
     if (args[1] != 0 && (args[0] == SIG_BLOCK_OP || args[0] == SIG_SETMASK_OP)) {
@@ -357,13 +345,11 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     }
   }
 
-  /* 10. Validate path pointers via guarded copy before forwarding to gate. */
   if (d && (d->path_arg[0] >= 0 || d->path_arg[1] >= 0)) {
-    long pv = validate_path_args(t, d, args);
+    long pv = validate_path_args(t, nr, d, args);
     if (pv < 0) return pv;
   }
 
-  /* 11. Forward to kernel gate and apply virtual RLIMIT_NOFILE on new fds. */
   long r = t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
 
   if (ctx && d && r >= 0) {

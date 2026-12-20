@@ -49,9 +49,10 @@ sec "0b. milestone 1 step 1 (boundary, table, BPF, dispatch)"
 run '"$STEP1"' 80
 
 sec "0c. milestone 1 step 2a (runtime base, 1GB window, uaccess, brk, nofile, ELF)"
-run '"$RT" --census 289,290,292,451 "$STEP2A"' 40
-run '"$RT" "$LD" --library-path "$LP" "$R/usr/bin/true"; echo "rt debian true rc=$?"'
-run '"$RT" "$LD" --library-path "$LP" "$R/usr/bin/uname" -a'
+TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 15"; export TO
+run '$TO "$RT" --census 289,290,292,451 "$STEP2A"' 40
+run '$TO "$RT" "$LD" --library-path "$LP" "$R/usr/bin/true"; echo "rt debian true rc=$?"'
+run '$TO "$RT" "$LD" --library-path "$LP" "$R/usr/bin/uname" -a'
 
 sec "1. app sandbox"
 run 'id; cat /proc/self/attr/current; echo'

@@ -17,6 +17,7 @@
 #define NR_WRITE         64
 #define NR_EXIT_GROUP    94
 #define NR_SET_ROBUST    99
+#define NR_SETITIMER     103
 #define NR_UNAME         160
 #define NR_GETRLIMIT     163
 #define NR_SETRLIMIT     164
@@ -36,6 +37,7 @@
 #define E_NOSYS  38
 
 struct rl64 { uint64_t cur, max; };
+struct k_itimerval { int64_t it_iv_s, it_iv_us, it_val_s, it_val_us; };
 
 static long raw6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
   register long x8 __asm__("x8") = nr;
@@ -67,6 +69,10 @@ static void report(const char *name, int ok) {
 }
 
 void _start(void) {
+  /* 10-second kernel watchdog (setitimer is UNTRAPPED) so a bug can never hang. */
+  struct k_itimerval tv = {0, 0, 10, 0};
+  raw6(NR_SETITIMER, 0 /* ITIMER_REAL */, (long)(uintptr_t)&tv, 0, 0, 0, 0);
+
   puts_fd("step2a in-runtime verification:\n");
 
   /* 1. Fixed header page at 0x7f00800000. */
@@ -88,7 +94,7 @@ void _start(void) {
   }
   report("virtual_brk", brk_ok);
 
-  /* 3. Guarded copy_from_user / copy_to_user -> -EFAULT without crashing. */
+  /* 3. Guarded copy_from_user / copy_to_user -> -EFAULT without crashing or looping. */
   long r_uname_null = raw6(NR_UNAME, 0, 0, 0, 0, 0, 0);
   long r_open_null = raw6(NR_OPENAT, -100, 0, 0, 0, 0, 0);
   long r_prl_bad = raw6(NR_PRLIMIT64, 0, 7, 0x1000, 0, 0, 0);

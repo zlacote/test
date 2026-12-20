@@ -2,13 +2,17 @@
  * Lock-free runtime stack and alternate signal stack pool (4.3, 4.5, B6, B26).
  *
  * Each thread slot occupies one 256 KB-aligned slice of the stack pool:
- *   [+0x00000, +0x04000)  16 KB guard page (PROT_NONE)
- *   [+0x04000, +0x14000)  64 KB alternate signal stack
- *   [+0x14000, +0x18000)  16 KB guard page (PROT_NONE)
- *   [+0x18000, +0x28000)  64 KB runtime stack
- *   [+0x28000, +0x2c000)  16 KB guard page (PROT_NONE)
- *   [+0x2c000, +0x30000)  16 KB thread slot metadata (struct ayana_thread_slot)
- *   [+0x30000, +0x40000)  reserved padding to 256 KB power-of-two boundary
+ *   [+0x00000, +0x04000)  16 KB lower guard page (PROT_NONE)
+ *   [+0x04000, +0x24000)  128 KB thread runtime & alternate signal stack
+ *   [+0x24000, +0x28000)  16 KB upper guard page (PROT_NONE)
+ *   [+0x28000, +0x2c000)  16 KB thread slot metadata (struct ayana_thread_slot)
+ *   [+0x2c000, +0x40000)  reserved padding to 256 KB power-of-two boundary
+ *
+ * Keeping the trap handler on this registered 128 KB sigaltstack ensures
+ * Linux's on_sig_stack(sp) stays true throughout SIGSYS handling, so nested
+ * signals (SIGSEGV/SIGBUS inside guarded copies, or async signals) push
+ * their frames below current sp instead of resetting sp to the top and
+ * clobbering the active SIGSYS rt_sigframe.
  *
  * Given any sp inside a slot, slot_base = sp & ~(AYANA_SLOT_STRIDE - 1),
  * giving O(1) thread identification with zero syscalls and zero locks.
@@ -24,18 +28,13 @@
 #define AYANA_SLOT_STRIDE      (1ULL << AYANA_SLOT_SHIFT)  /* 256 KB */
 #define AYANA_SLOT_GUARD_SIZE  0x04000ULL                  /* 16 KB (4K & 16K safe) */
 #define AYANA_SLOT_ALT_OFF     0x04000ULL
-#define AYANA_SLOT_ALT_SIZE    0x10000ULL                  /* 64 KB */
-#define AYANA_SLOT_GUARD2_OFF  0x14000ULL
-#define AYANA_SLOT_RT_OFF      0x18000ULL
-#define AYANA_SLOT_RT_SIZE     0x10000ULL                  /* 64 KB */
-#define AYANA_SLOT_GUARD3_OFF  0x28000ULL
-#define AYANA_SLOT_META_OFF    0x2c000ULL
+#define AYANA_SLOT_ALT_SIZE    0x20000ULL                  /* 128 KB */
+#define AYANA_SLOT_GUARD2_OFF  0x24000ULL
+#define AYANA_SLOT_META_OFF    0x28000ULL
 
 #define AYANA_SLOT_MAGIC       0x534c4f54u                 /* "SLOT" */
 #define AYANA_SLOT_NONE        0xffffffffu
 
-/* Optional mprotect callback so host tests and freestanding runtime both set
- * real PROT_NONE guard pages lazily on first carve. Returns 0 on success. */
 typedef long (*ayana_mprotect_fn)(void *addr, uint64_t len, int prot);
 
 struct ayana_thread_slot {
@@ -46,10 +45,10 @@ struct ayana_thread_slot {
   uint64_t slot_base;
   uint64_t alt_stack_base;
   uint64_t alt_stack_size;
-  uint64_t rt_stack_top;    /* highest usable aligned sp of runtime stack */
+  uint64_t rt_stack_top;    /* highest usable aligned sp of the 128 KB stack */
   struct ayana_thread thread;
   struct ayana_arena arena;
-  uint64_t saved_ret_pc;    /* used by vfork/signal restart in later steps */
+  uint64_t saved_ret_pc;
   uint64_t saved_ret_sp;
 };
 
@@ -68,19 +67,13 @@ int ayana_stacks_init(struct ayana_stack_pool *sp,
                       ayana_mprotect_fn mprotect_cb,
                       struct ayana_alloc_pool *alloc_pool);
 
-/* Allocate a slot (reusing from lock-free freelist or carving lazily).
- * Returns NULL when the pool is exhausted (-EAGAIN for clone). */
 struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp);
 
-/* Return a slot to the lock-free freelist. */
 void ayana_stacks_free(struct ayana_stack_pool *sp, struct ayana_thread_slot *slot);
 
-/* O(1) lookup of the slot owning `ptr` (alt stack or runtime stack). */
 struct ayana_thread_slot *ayana_stacks_from_sp(const struct ayana_stack_pool *sp,
                                                uint64_t ptr);
 
-/* Reclaim all slots other than `keep_slot` after fork() in a multithreaded
- * process (decision D6, section 4.5). */
 void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
                             struct ayana_thread_slot *keep_slot);
 
