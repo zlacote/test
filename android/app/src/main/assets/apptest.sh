@@ -15,6 +15,7 @@ STEP2A="$LIB/libayanastep2a.so"
 STEP2B="$LIB/libayanastep2b.so"
 STEP2C="$LIB/libayanastep2c.so"
 STEP3A="$LIB/libayanastep3a.so"
+STEP3B="$LIB/libayanastep3b.so"
 LD="$R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 LP="$R/usr/lib/aarch64-linux-gnu"
 # The lib dir path contains "=" (/data/app/~~xxx==/...), which env(1) would
@@ -22,8 +23,10 @@ LP="$R/usr/lib/aarch64-linux-gnu"
 # exec through it is still an exec of the file in the lib dir.
 RUNL="$HOME/ayana-run"
 ln -sf "$RUN" "$RUNL"
+RTL="$HOME/ayana-rt"
+ln -sf "$RT" "$RTL"
 AYANA_ENGINE_CHILD_PIDFILE="$HOME/engine-child.pid"
-export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A STEP2B STEP2C STEP3A FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
+export RUN RUNL RTL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A STEP2B STEP2C STEP3A STEP3B FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -58,8 +61,13 @@ sec "0e. milestone 1 step 2c (token, execve/vfork/memfd, shared state, clone thr
 run '$TO "$RT" --census 289,290,292,451 "$STEP2C"' 40
 
 sec "0f. milestone 1 step 3a (mount, path resolution, UTS, time, Debian bash in new runtime)"
-run '$TO "$RT" --root "$R" --hostname ayana-box --census 289,290,292,451 "$STEP3A"' 40
-run '$TO env -i HOME=/root TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$RT" --root "$R" --hostname ayana-s23 --census 289,290,292,451 /usr/bin/bash -c "cat /etc/os-release | head -n 2; cd /etc && pwd; uname -n; sh -c \"echo nested-exec-ok\""' 25
+cp "$STEP3A" "$R/tmp/step3a" && chmod 755 "$R/tmp/step3a"
+run '$TO "$RTL" --root "$R" --hostname ayana-box --census 289,290,292,451 /tmp/step3a' 40
+run '$TO env -i HOME=/root TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$RTL" --root "$R" --hostname ayana-s23 --census 289,290,292,451 /usr/bin/bash -c "cat /etc/os-release | head -n 2; cd /etc && pwd; uname -n; id; whoami; sh -c \"echo nested-exec-ok\""' 25
+
+sec "0g. milestone 1 step 3b (user ns, caps, xattr meta, DAC, pid 1, scoped kill)"
+cp "$STEP3B" "$R/tmp/step3b" && chmod 755 "$R/tmp/step3b"
+run '$TO "$RTL" --root "$R" --pid1 --census 289,290,292,451 /tmp/step3b' 40
 
 if [ "${RUN_LEGACY:-0}" = "1" ]; then
 

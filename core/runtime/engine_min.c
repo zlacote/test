@@ -1,5 +1,5 @@
 /*
- * Milestone 1, Step 3a engine implementation behind core/include/ayana/engine.h.
+ * Milestone 1, Step 3b engine implementation behind core/include/ayana/engine.h.
  *
  * Implements:
  *   - Platform-blocked syscall handling (census mask + ENOSYS fallbacks)
@@ -12,8 +12,14 @@
  *   - Program seccomp-BPF filter installation & runtime evaluation (4.2, B9)
  *   - Continuity across execve / execveat with token fd & PT_INTERP (4.5, B10)
  *   - Mount namespace & path resolution (3.1, 4.6), reverse getcwd/readlinkat,
- *     hardlink fallback copy, chroot, dynamic mount/umount2
- *   - Virtual UTS and Time namespaces (3.4, 4.8) and virtual unshare()
+ *     Milestone 1 linkat copy fallback (replaced by hardlink store in Step 7),
+ *     chroot, dynamic mount/umount2
+ *   - User namespace (3.2): virtual uid/gid/groups/capabilities, user.ayana.meta
+ *     xattr metadata, real disk mode >= 0600/0700, non-root DAC checks, virtual
+ *     setuid/setgid + AT_SECURE on execve, mknodat device nodes
+ *   - PID namespace (3.3): identity & translated PIDs, pid 1 subreaper,
+ *     setpgid/getpgid/getsid/setsid, container-scoped kill(-1/0/-pgid)
+ *   - Virtual UTS and Time namespaces (3.4) and virtual unshare()
  *   - Lock-depth invariant check before blocking syscalls (section 5)
  *
  * Built freestanding with zero libc, zero external symbols, stack <= 512 B.
@@ -31,6 +37,8 @@
 #include "ayana/fd_policy.h"
 #include "ayana/keeper_ipc.h"
 #include "ayana/mount.h"
+#include "ayana/ns_pid.h"
+#include "ayana/ns_user.h"
 #include "ayana/ns_uts_time.h"
 #include "ayana/prog_seccomp.h"
 #include "ayana/shared_state.h"
@@ -38,38 +46,67 @@
 #include "ayana/token.h"
 #include "ayana/util.h"
 
+#define NR_LSETXATTR      6
+#define NR_FSETXATTR      7
+#define NR_LGETXATTR      9
+#define NR_FGETXATTR      10
 #define NR_GETCWD         17
 #define NR_DUP            23
 #define NR_DUP3           24
 #define NR_FCNTL          25
+#define NR_MKNODAT        33
 #define NR_UNLINKAT       35
 #define NR_SYMLINKAT      36
 #define NR_LINKAT         37
 #define NR_RENAMEAT       38
 #define NR_UMOUNT2        39
 #define NR_MOUNT          40
+#define NR_FACCESSAT      48
 #define NR_CHROOT         51
+#define NR_FCHMOD         52
 #define NR_FCHMODAT       53
 #define NR_FCHOWNAT       54
+#define NR_FCHOWN         55
 #define NR_OPENAT         56
 #define NR_CLOSE          57
 #define NR_PIPE2          59
 #define NR_READ           63
 #define NR_WRITE          64
 #define NR_PREAD64        67
-#define NR_SENDFILE       71
 #define NR_READLINKAT     78
 #define NR_NEWFSTATAT     79
+#define NR_FSTAT          80
 #define NR_UTIMENSAT      88
+#define NR_CAPGET         90
+#define NR_CAPSET         91
 #define NR_UNSHARE        97
 #define NR_SET_ROBUST     99
 #define NR_CLOCK_SETTIME  112
 #define NR_CLOCK_GETTIME  113
 #define NR_CLOCK_NSLEEP   115
+#define NR_KILL           129
+#define NR_TKILL          130
+#define NR_TGKILL         131
 #define NR_SIGALTSTACK    132
 #define NR_RT_SIGACTION   134
 #define NR_RT_SIGPROCMASK 135
 #define NR_RT_SIGPENDING  136
+#define NR_SETREGID       143
+#define NR_SETGID         144
+#define NR_SETREUID       145
+#define NR_SETUID         146
+#define NR_SETRESUID      147
+#define NR_GETRESUID      148
+#define NR_SETRESGID      149
+#define NR_GETRESGID      150
+#define NR_SETFSUID       151
+#define NR_SETFSGID       152
+#define NR_SETPGID        154
+#define NR_GETPGID        155
+#define NR_GETSID         156
+#define NR_SETSID         157
+#define NR_GETGROUPS      158
+#define NR_SETGROUPS      159
 #define NR_UNAME          160
 #define NR_SETHOSTNAME    161
 #define NR_SETDOMAINNAME  162
@@ -77,7 +114,13 @@
 #define NR_SETRLIMIT      164
 #define NR_PRCTL          167
 #define NR_GETTIMEOFDAY   169
-#define NR_SOCKETPAIR     199
+#define NR_GETPID         172
+#define NR_GETPPID        173
+#define NR_GETUID         174
+#define NR_GETEUID        175
+#define NR_GETGID         176
+#define NR_GETEGID        177
+#define NR_GETTID         178
 #define NR_BRK            214
 #define NR_MUNMAP         215
 #define NR_MREMAP         216
@@ -90,11 +133,11 @@
 #define NR_SECCOMP        277
 #define NR_MEMFD_CREATE   279
 #define NR_EXECVEAT       281
-#define NR_COPY_FRANGE    285
 #define NR_PKEY_MPROTECT  288
 #define NR_STATX          291
 #define NR_CLOSE_RANGE    436
 #define NR_OPENAT2        437
+#define NR_FACCESSAT2     439
 #define NR_FCHMODAT2      452
 
 #define E_PERM      1
@@ -105,7 +148,6 @@
 #define E_ACCES     13
 #define E_FAULT     14
 #define E_BUSY      16
-#define E_NOTDIR    20
 #define E_INVAL     22
 #define E_MFILE     24
 #define E_ROFS      30
@@ -136,7 +178,6 @@
 #define MREMAP_FIXED_BIT    0x02UL
 
 #define MS_RDONLY_BIT       0x0001UL
-#define MS_REMOUNT_BIT      0x0020UL
 #define MS_BIND_BIT         0x1000UL
 
 #define CLONE_NEWTIME_BIT   0x00000080UL
@@ -149,6 +190,8 @@
 
 #define PR_GET_DUMPABLE_OP     3
 #define PR_SET_DUMPABLE_OP     4
+#define PR_GET_KEEPCAPS_OP     7
+#define PR_SET_KEEPCAPS_OP     8
 #define PR_GET_SECCOMP_OP      21
 #define PR_SET_SECCOMP_OP      22
 #define PR_SET_NO_NEW_PRIVS_OP 38
@@ -159,9 +202,16 @@
 
 #if defined(__aarch64__)
 #define STAT_MODE_OFF 16u
+#define STAT_UID_OFF  24u
+#define STAT_GID_OFF  28u
+#define STAT_SIZE_BYTES 128u
 #else
 #define STAT_MODE_OFF 24u
+#define STAT_UID_OFF  28u
+#define STAT_GID_OFF  32u
+#define STAT_SIZE_BYTES 144u
 #endif
+#define STATX_SIZE_BYTES 256u
 
 struct ayana_rlimit64 {
   uint64_t rlim_cur;
@@ -182,6 +232,8 @@ struct ayana_min_ctx {
   struct ayana_mount_table mount;
   struct ayana_uts_state uts;
   struct ayana_time_state time_ns;
+  struct ayana_creds creds;
+  struct ayana_pid_state pid_ns;
   struct ayana_alloc_pool *pool;
   struct ayana_cache_arena cache;
   struct ayana_arena *main_arena;
@@ -309,6 +361,30 @@ void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup
   ayana_uts_init(&ctx->uts, scfg->uts_nodename, scfg->uts_domainname);
   ayana_time_init(&ctx->time_ns, scfg->time_mono_off_ns,
                   scfg->time_boot_off_ns, scfg->time_real_off_ns);
+
+  /* User namespace credentials (3.2): virtual root (0:0) by default, or restored from token. */
+  ayana_creds_init(&ctx->creds, scfg->real_uid, scfg->real_gid, scfg->ruid, scfg->rgid);
+  if (scfg->has_tok_creds) {
+    ctx->creds.ruid = scfg->ruid;
+    ctx->creds.euid = scfg->euid;
+    ctx->creds.suid = scfg->suid;
+    ctx->creds.fsuid = scfg->fsuid;
+    ctx->creds.rgid = scfg->rgid;
+    ctx->creds.egid = scfg->egid;
+    ctx->creds.sgid = scfg->sgid;
+    ctx->creds.fsgid = scfg->fsgid;
+    ctx->creds.cap_eff = scfg->cap_eff;
+    ctx->creds.cap_prm = scfg->cap_prm;
+    ctx->creds.cap_inh = scfg->cap_inh;
+  }
+
+  /* PID namespace state (3.3). */
+  ayana_pid_init(&ctx->pid_ns, t->pid_real, t->pid_virt,
+                 scfg->ppid_virt, scfg->pgid_virt, scfg->sid_virt);
+  if (ctx->pid_ns.is_translated) {
+    t->cond_flags |= AYANA_COND_PID_TRANS;
+  }
+
   t->engine_ctx = ctx;
   if (ayana_time_is_nonzero(&ctx->time_ns)) {
     t->cond_flags |= AYANA_COND_TIME_OFFSET;
@@ -326,6 +402,8 @@ void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid) {
   ayana_mount_post_fork(&ctx->mount);
   ayana_uts_post_fork(&ctx->uts);
   ayana_time_post_fork(&ctx->time_ns);
+  ayana_creds_post_fork(&ctx->creds);
+  ayana_pid_post_fork(&ctx->pid_ns, t->pid_real, t->pid_virt);
 }
 
 void ayana_min_init_vfork_shadow(struct ayana_thread *t, struct ayana_vfork_shadow *out) {
@@ -478,6 +556,14 @@ static long handle_prctl(struct ayana_thread *t, struct ayana_min_ctx *ctx, cons
   if (opt == PR_GET_DUMPABLE_OP) {
     return (long)(t->is_vfork_child ? t->vfork.virt_dumpable : ctx->virt_dumpable);
   }
+  if (opt == PR_GET_KEEPCAPS_OP) {
+    return (long)ctx->creds.keep_caps;
+  }
+  if (opt == PR_SET_KEEPCAPS_OP) {
+    if (args[1] != 0L && args[1] != 1L) return -E_INVAL;
+    if (!t->is_vfork_child) ctx->creds.keep_caps = (uint32_t)args[1];
+    return 0;
+  }
   if (opt == PR_GET_SECCOMP_OP) {
     return (long)ctx->prog_seccomp.mode;
   }
@@ -490,8 +576,6 @@ static long handle_prctl(struct ayana_thread *t, struct ayana_min_ctx *ctx, cons
   return t->ops->gate(NR_PRCTL, args[0], args[1], args[2], args[3], args[4], args[5]);
 }
 
-/* Dedicated noinline uname handler: stack-local 390 B utsname (zero arena needed,
- * never fails with -ENOMEM) + virtual UTS nodename/domainname translation (3.4). */
 static __attribute__((noinline))
 long handle_uname_fallback(struct ayana_thread *t, struct ayana_min_ctx *ctx, void *user_buf) {
   long r = t->ops->gate(NR_UNAME, (long)(uintptr_t)user_buf, 0, 0, 0, 0, 0);
@@ -530,6 +614,7 @@ static long handle_rlimit(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                           long nr, const long args[6]) {
   uint64_t cur_v = t->is_vfork_child ? t->vfork.rlimit_nofile_cur : ctx->fd_policy.virt_cur;
   uint64_t max_v = t->is_vfork_child ? t->vfork.rlimit_nofile_max : ctx->fd_policy.virt_max;
+  int can_raise = ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_RESOURCE);
 
   if (nr == NR_GETRLIMIT) {
     if (args[0] == RLIMIT_NOFILE_NUM) {
@@ -546,12 +631,12 @@ static long handle_rlimit(struct ayana_thread *t, struct ayana_min_ctx *ctx,
       if (cr < 0) return cr;
       if (t->is_vfork_child) {
         if (rl.rlim_cur > rl.rlim_max) return -E_INVAL;
-        if (rl.rlim_max > t->vfork.rlimit_nofile_max) return -E_PERM;
+        if (rl.rlim_max > t->vfork.rlimit_nofile_max && !can_raise) return -E_PERM;
         t->vfork.rlimit_nofile_cur = rl.rlim_cur;
         t->vfork.rlimit_nofile_max = rl.rlim_max;
         return 0;
       }
-      long sr = ayana_fd_policy_setrlimit(&ctx->fd_policy, rl.rlim_cur, rl.rlim_max, 0);
+      long sr = ayana_fd_policy_setrlimit(&ctx->fd_policy, rl.rlim_cur, rl.rlim_max, can_raise);
       if (sr == 0) sync_public_state(t, ctx);
       return sr;
     }
@@ -572,12 +657,12 @@ static long handle_rlimit(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     if (has_new) {
       if (t->is_vfork_child) {
         if (new_rl.rlim_cur > new_rl.rlim_max) return -E_INVAL;
-        if (new_rl.rlim_max > t->vfork.rlimit_nofile_max) return -E_PERM;
+        if (new_rl.rlim_max > t->vfork.rlimit_nofile_max && !can_raise) return -E_PERM;
         t->vfork.rlimit_nofile_cur = new_rl.rlim_cur;
         t->vfork.rlimit_nofile_max = new_rl.rlim_max;
         return 0;
       }
-      long sr = ayana_fd_policy_setrlimit(&ctx->fd_policy, new_rl.rlim_cur, new_rl.rlim_max, 0);
+      long sr = ayana_fd_policy_setrlimit(&ctx->fd_policy, new_rl.rlim_cur, new_rl.rlim_max, can_raise);
       if (sr < 0) return sr;
       sync_public_state(t, ctx);
     }
@@ -586,7 +671,80 @@ static long handle_rlimit(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
 }
 
-/* Scratch block allocated in thread arena for execve / path translation. */
+static long handle_user_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                                    long nr, const long args[6], int *handled) {
+  *handled = 1;
+  switch (nr) {
+    case NR_GETUID:  return (long)ctx->creds.ruid;
+    case NR_GETEUID: return (long)ctx->creds.euid;
+    case NR_GETGID:  return (long)ctx->creds.rgid;
+    case NR_GETEGID: return (long)ctx->creds.egid;
+    case NR_GETRESUID:
+      return ayana_creds_getresuid(&ctx->creds, t, (void *)(uintptr_t)args[0],
+                                   (void *)(uintptr_t)args[1], (void *)(uintptr_t)args[2]);
+    case NR_GETRESGID:
+      return ayana_creds_getresgid(&ctx->creds, t, (void *)(uintptr_t)args[0],
+                                   (void *)(uintptr_t)args[1], (void *)(uintptr_t)args[2]);
+    case NR_SETUID:    return ayana_creds_setuid(&ctx->creds, (uint32_t)args[0]);
+    case NR_SETGID:    return ayana_creds_setgid(&ctx->creds, (uint32_t)args[0]);
+    case NR_SETREUID:  return ayana_creds_setreuid(&ctx->creds, (uint32_t)args[0], (uint32_t)args[1]);
+    case NR_SETREGID:  return ayana_creds_setregid(&ctx->creds, (uint32_t)args[0], (uint32_t)args[1]);
+    case NR_SETRESUID: return ayana_creds_setresuid(&ctx->creds, (uint32_t)args[0], (uint32_t)args[1], (uint32_t)args[2]);
+    case NR_SETRESGID: return ayana_creds_setresgid(&ctx->creds, (uint32_t)args[0], (uint32_t)args[1], (uint32_t)args[2]);
+    case NR_SETFSUID:  return ayana_creds_setfsuid(&ctx->creds, (uint32_t)args[0]);
+    case NR_SETFSGID:  return ayana_creds_setfsgid(&ctx->creds, (uint32_t)args[0]);
+    case NR_GETGROUPS: return ayana_creds_getgroups(&ctx->creds, t, args[0], (void *)(uintptr_t)args[1]);
+    case NR_SETGROUPS: return ayana_creds_setgroups(&ctx->creds, t, args[0], (const void *)(uintptr_t)args[1]);
+    case NR_CAPGET:    return ayana_creds_capget(&ctx->creds, t, (void *)(uintptr_t)args[0], (void *)(uintptr_t)args[1]);
+    case NR_CAPSET:    return ayana_creds_capset(&ctx->creds, t, (void *)(uintptr_t)args[0], (const void *)(uintptr_t)args[1]);
+    default:
+      *handled = 0;
+      return 0;
+  }
+}
+
+static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                                   long nr, const long args[6], int *handled) {
+  *handled = 1;
+  switch (nr) {
+    case NR_GETPID:
+      return (long)ctx->pid_ns.pid_virt;
+    case NR_GETPPID:
+      if (ctx->pid_ns.ppid_virt != 0u) return (long)ctx->pid_ns.ppid_virt;
+      if (ctx->pid_ns.is_init) return 0;
+      return t->ops->gate(NR_GETPPID, 0, 0, 0, 0, 0, 0);
+    case NR_GETTID:
+      return (long)t->tid_virt;
+    case NR_GETPGID:
+      return ayana_pid_getpgid(&ctx->pid_ns, &ctx->shstate, (uint32_t)args[0],
+                               t->ops->gate, NR_GETPGID);
+    case NR_SETPGID:
+      return ayana_pid_setpgid(&ctx->pid_ns, &ctx->shstate, (uint32_t)args[0], (uint32_t)args[1],
+                               t->ops->gate, NR_SETPGID);
+    case NR_GETSID:
+      return ayana_pid_getsid(&ctx->pid_ns, &ctx->shstate, (uint32_t)args[0],
+                              t->ops->gate, NR_GETSID);
+    case NR_SETSID:
+      return ayana_pid_setsid(&ctx->pid_ns, t->ops->gate, NR_SETSID);
+    case NR_KILL:
+      return ayana_pid_kill(t, &ctx->pid_ns, &ctx->shstate, (int32_t)args[0], (int)args[1],
+                            ctx->creds.euid, ayana_creds_has_cap(&ctx->creds, AYANA_CAP_KILL),
+                            NR_KILL);
+    case NR_TKILL: {
+      uint32_t rtid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)args[0]);
+      return t->ops->gate(NR_TKILL, (long)rtid, args[1], 0, 0, 0, 0);
+    }
+    case NR_TGKILL: {
+      uint32_t rtgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)args[0]);
+      uint32_t rtid  = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)args[1]);
+      return t->ops->gate(NR_TGKILL, (long)rtgid, (long)rtid, args[2], 0, 0, 0);
+    }
+    default:
+      *handled = 0;
+      return 0;
+  }
+}
+
 struct ayana_exec_scratch {
   char path[512];
   char interp[256];
@@ -594,6 +752,7 @@ struct ayana_exec_scratch {
   char hdr[256];
   char *argv_vec[128];
   struct ayana_mount_scratch msc;
+  struct ayana_creds next_creds;
   struct ayana_state_token tok;
 };
 
@@ -772,10 +931,23 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     goto fail_close;
   }
 
+  /* Apply virtual setuid / setgid bits from target_fd xattr metadata (3.2). */
+  sc->next_creds = ctx->creds;
+  uint32_t nnp_eff = t->is_vfork_child ? t->vfork.virt_no_new_privs : ctx->virt_no_new_privs;
+  int set_secure = 0;
+  struct ayana_xattr_meta tmeta;
+  if (ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, (int)target_fd, &tmeta)) {
+    uint32_t fuid = (tmeta.flags & AYANA_META_F_HAS_UID) ? tmeta.uid : 0u;
+    uint32_t fgid = (tmeta.flags & AYANA_META_F_HAS_GID) ? tmeta.gid : 0u;
+    uint32_t fmod = (tmeta.flags & AYANA_META_F_HAS_MODE) ? tmeta.mode : 0755u;
+    ayana_creds_apply_exec(&sc->next_creds, fuid, fgid, fmod, nnp_eff, &set_secure);
+  }
+
   ayana_token_init(&sc->tok);
   sc->tok.flags = AYANA_TOK_F_FILTER_INSTALLED;
   if (interp_fd >= 0) sc->tok.flags |= AYANA_TOK_F_HAS_INTERP;
   if (ctx->shstate_fd >= 0) sc->tok.flags |= AYANA_TOK_F_HAS_STATE;
+  if (set_secure) sc->tok.flags |= AYANA_TOK_F_SET_SECURE;
   if (ctx->mount.active_ns) {
     sc->tok.flags |= AYANA_TOK_F_HAS_ROOT;
     ayana_memcpy(sc->tok.root_real, ctx->mount.root_real, AYANA_TOKEN_PATH_MAX);
@@ -788,15 +960,30 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   sc->tok.time_boot_off_ns = ctx->time_ns.boottime_off_ns;
   sc->tok.time_real_off_ns = ctx->time_ns.realtime_off_ns;
 
+  sc->tok.ruid = sc->next_creds.ruid;
+  sc->tok.euid = sc->next_creds.euid;
+  sc->tok.suid = sc->next_creds.suid;
+  sc->tok.fsuid = sc->next_creds.fsuid;
+  sc->tok.rgid = sc->next_creds.rgid;
+  sc->tok.egid = sc->next_creds.egid;
+  sc->tok.sgid = sc->next_creds.sgid;
+  sc->tok.fsgid = sc->next_creds.fsgid;
+  sc->tok.cap_eff = sc->next_creds.cap_eff;
+  sc->tok.cap_prm = sc->next_creds.cap_prm;
+  sc->tok.cap_inh = sc->next_creds.cap_inh;
+
+  sc->tok.pid_virt = ctx->pid_ns.pid_virt;
+  sc->tok.ppid_virt = ctx->pid_ns.ppid_virt;
+  sc->tok.pgid_virt = ctx->pid_ns.pgid_virt;
+  sc->tok.sid_virt = ctx->pid_ns.sid_virt;
+
   if (ctx->keeper_sock_len > 0u) {
     sc->tok.flags |= AYANA_TOK_F_HAS_KEEPER;
     ayana_memcpy(sc->tok.keeper_sock_path, ctx->keeper_sock_path, ctx->keeper_sock_len);
     sc->tok.keeper_sock_len = ctx->keeper_sock_len;
   }
   sc->tok.generation = ctx->generation + 1u;
-  sc->tok.pid_virt = t->pid_virt;
-  /* Propagate vfork child's own shadow state if exec'ing from vfork (4.5). */
-  sc->tok.virt_no_new_privs = t->is_vfork_child ? t->vfork.virt_no_new_privs : ctx->virt_no_new_privs;
+  sc->tok.virt_no_new_privs = nnp_eff;
   sc->tok.virt_dumpable = t->is_vfork_child ? t->vfork.virt_dumpable : ctx->virt_dumpable;
   sc->tok.rlimit_nofile_cur = t->is_vfork_child ? t->vfork.rlimit_nofile_cur : ctx->fd_policy.virt_cur;
   sc->tok.rlimit_nofile_max = t->is_vfork_child ? t->vfork.rlimit_nofile_max : ctx->fd_policy.virt_max;
@@ -933,7 +1120,8 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return cr < 0 ? cr : out_len;
 }
 
-/* Hardlink fallback copy when Android app storage refuses linkat() with EACCES/EPERM. */
+/* Milestone 1 linkat fallback copy when Android app storage refuses hard links
+ * with EACCES/EPERM (full hard-link inode store arrives in Milestone 2, Step 7). */
 static __attribute__((noinline))
 long emu_hardlink_copy(struct ayana_thread *t, struct ayana_mount_scratch *sc,
                        const char *old_real, const char *new_real, long flags) {
@@ -986,6 +1174,7 @@ long emu_hardlink_copy(struct ayana_thread *t, struct ayana_mount_scratch *sc,
 
 static long handle_mount_umount(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                                 long nr, const long args[6]) {
+  if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN)) return -E_PERM;
   struct ayana_arena *ar = thread_arena(t, ctx);
   if (!ar) return -E_NOMEM;
   struct ayana_mount_scratch *sc = (struct ayana_mount_scratch *)ayana_arena_alloc(ar, sizeof(*sc));
@@ -1000,7 +1189,6 @@ static long handle_mount_umount(struct ayana_thread *t, struct ayana_min_ctx *ct
                                     t->ops->gate, &g_mnt_nrs);
     r = (rc < 0) ? rc : ayana_mount_remove(&ctx->mount, sc->virt);
   } else {
-    /* mount(source, target, fstype, flags, data) */
     uint64_t mflags = (uint64_t)args[3];
     uint32_t rflags = AYANA_MNT_F_RUNTIME | ((mflags & MS_RDONLY_BIT) ? AYANA_MNT_F_RDONLY : 0u);
     long tn = t->ops->copy_str_from_user(sc->tmp, (const char *)(uintptr_t)args[1], sizeof(sc->tmp));
@@ -1034,7 +1222,9 @@ static long handle_mount_umount(struct ayana_thread *t, struct ayana_min_ctx *ct
 }
 
 static long handle_chroot(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
-  if (!ctx->mount.active_ns) return -E_PERM;
+  if (!ctx->mount.active_ns || !ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_CHROOT)) {
+    return -E_PERM;
+  }
   struct ayana_arena *ar = thread_arena(t, ctx);
   if (!ar) return -E_NOMEM;
   struct ayana_mount_scratch *sc = (struct ayana_mount_scratch *)ayana_arena_alloc(ar, sizeof(*sc));
@@ -1064,9 +1254,231 @@ static long handle_unshare(struct ayana_min_ctx *ctx, uint64_t flags) {
   uint64_t supported = CLONE_NEWNS_BIT | CLONE_NEWUTS_BIT | CLONE_NEWTIME_BIT |
                        CLONE_NEWUSER_BIT | CLONE_NEWIPC_BIT | CLONE_NEWPID_BIT | CLONE_NEWNET_BIT;
   if ((flags & ~supported) != 0ULL) return -E_INVAL;
+  if ((flags & CLONE_NEWUSER_BIT) != 0ULL) {
+    ctx->creds.ns_id++;
+    ctx->creds.cap_eff = AYANA_CAP_FULL_MASK;
+    ctx->creds.cap_prm = AYANA_CAP_FULL_MASK;
+    ctx->creds.cap_bnd = AYANA_CAP_FULL_MASK;
+  } else if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN)) {
+    return -E_PERM;
+  }
   if (flags & CLONE_NEWUTS_BIT) ctx->uts.ns_id++;
   if (flags & CLONE_NEWTIME_BIT) ctx->time_ns.ns_id++;
+  if (flags & CLONE_NEWPID_BIT) ctx->pid_ns.ns_id++;
   return 0;
+}
+
+/* Virtual fchmod / fchown / fstat on an already-open descriptor. */
+static __attribute__((noinline))
+long handle_fd_meta(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                    long nr, const long args[6]) {
+  int fd = (int)args[0];
+  if (ayana_fd_is_reserved(&ctx->fd_policy, fd)) return -E_BADF;
+
+  if (nr == NR_FSTAT) {
+    uint8_t st[160];
+    long r = t->ops->gate(NR_FSTAT, fd, (long)(uintptr_t)st, 0, 0, 0, 0);
+    if (r < 0) return r;
+    struct ayana_xattr_meta meta;
+    int has_m = ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, fd, &meta);
+    ayana_stat_patch_aarch64(st, ctx->creds.real_uid, ctx->creds.real_gid,
+                             has_m ? &meta : NULL, 0);
+    long cr = t->ops->copy_to_user((void *)(uintptr_t)args[1], st, STAT_SIZE_BYTES);
+    return cr < 0 ? cr : 0;
+  }
+
+  if (nr == NR_FCHMOD) {
+    uint8_t st[160];
+    long sr = t->ops->gate(NR_FSTAT, fd, (long)(uintptr_t)st, 0, 0, 0, 0);
+    if (sr < 0) return sr;
+    uint32_t cur_mode = 0u;
+    ayana_memcpy(&cur_mode, st + STAT_MODE_OFF, 4u);
+    int is_dir = ((cur_mode & 0170000u) == 0040000u) ? 1 : 0;
+
+    struct ayana_xattr_meta meta;
+    int has_m = ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, fd, &meta);
+    uint32_t fuid = (has_m && (meta.flags & AYANA_META_F_HAS_UID)) ? meta.uid : 0u;
+    if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_FOWNER) && ctx->creds.euid != fuid) {
+      return -E_PERM;
+    }
+
+    uint32_t virt_mode = (uint32_t)args[1] & 07777u;
+    uint32_t disk_mode = 0u;
+    int need_x = ayana_disk_mode_for_virt(virt_mode, is_dir, &disk_mode);
+    long r = t->ops->gate(NR_FCHMOD, fd, (long)disk_mode, 0, 0, 0, 0);
+    if (r < 0) return r;
+    if (need_x || has_m) {
+      if (!has_m) ayana_memset(&meta, 0, sizeof(meta));
+      meta.flags |= AYANA_META_F_HAS_MODE;
+      meta.mode = virt_mode;
+      ayana_meta_set_fd(t->ops->gate, NR_FSETXATTR, fd, &meta);
+    }
+    return 0;
+  }
+
+  if (nr == NR_FCHOWN) {
+    uint8_t st[160];
+    long sr = t->ops->gate(NR_FSTAT, fd, (long)(uintptr_t)st, 0, 0, 0, 0);
+    if (sr < 0) return sr;
+    uint32_t new_uid = (uint32_t)args[1];
+    uint32_t new_gid = (uint32_t)args[2];
+    if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_CHOWN)) {
+      if (new_uid != 0xffffffffu && new_uid != ctx->creds.euid) return -E_PERM;
+      if (new_gid != 0xffffffffu && !ayana_creds_in_group(&ctx->creds, new_gid)) return -E_PERM;
+    }
+    struct ayana_xattr_meta meta;
+    if (!ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, fd, &meta)) {
+      ayana_memset(&meta, 0, sizeof(meta));
+    }
+    if (new_uid != 0xffffffffu) { meta.uid = new_uid; meta.flags |= AYANA_META_F_HAS_UID; }
+    if (new_gid != 0xffffffffu) { meta.gid = new_gid; meta.flags |= AYANA_META_F_HAS_GID; }
+    ayana_meta_set_fd(t->ops->gate, NR_FSETXATTR, fd, &meta);
+    return 0;
+  }
+
+  return -E_NOSYS;
+}
+
+static __attribute__((noinline))
+long handle_path_meta_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                          long nr, const char *real_p, int is_shared_storage,
+                          const long args[6]) {
+  if (nr == NR_FCHMODAT || nr == NR_FCHMODAT2) {
+    long flags = (nr == NR_FCHMODAT2) ? args[3] : 0L;
+    uint8_t st[160];
+    long sr = t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                           (long)(uintptr_t)st,
+                           (flags & AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0L, 0, 0);
+    if (sr < 0) return sr; /* returns -ENOENT even on /sdcard when file does not exist! */
+    if (is_shared_storage) return 0;
+
+    uint32_t cur_mode = 0u;
+    ayana_memcpy(&cur_mode, st + STAT_MODE_OFF, 4u);
+    int is_dir = ((cur_mode & 0170000u) == 0040000u) ? 1 : 0;
+
+    struct ayana_xattr_meta meta;
+    int has_m = ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta);
+    uint32_t fuid = (has_m && (meta.flags & AYANA_META_F_HAS_UID)) ? meta.uid : 0u;
+    if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_FOWNER) && ctx->creds.euid != fuid) {
+      return -E_PERM;
+    }
+
+    uint32_t virt_mode = (uint32_t)args[2] & 07777u;
+    uint32_t disk_mode = 0u;
+    int need_x = ayana_disk_mode_for_virt(virt_mode, is_dir, &disk_mode);
+    long r = t->ops->gate(NR_FCHMODAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                          (long)disk_mode, 0, 0, 0);
+    if (r < 0) return r;
+    if (need_x || has_m) {
+      if (!has_m) ayana_memset(&meta, 0, sizeof(meta));
+      meta.flags |= AYANA_META_F_HAS_MODE;
+      meta.mode = virt_mode;
+      ayana_meta_set_path(t->ops->gate, NR_LSETXATTR, real_p, &meta);
+    }
+    return 0;
+  }
+
+  if (nr == NR_FCHOWNAT) {
+    uint8_t st[160];
+    long sr = t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                           (long)(uintptr_t)st,
+                           (args[4] & AT_SYMLINK_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0L, 0, 0);
+    if (sr < 0) return sr; /* returns -ENOENT even on /sdcard when file does not exist! */
+    if (is_shared_storage) return 0;
+
+    uint32_t new_uid = (uint32_t)args[2];
+    uint32_t new_gid = (uint32_t)args[3];
+    if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_CHOWN)) {
+      if (new_uid != 0xffffffffu && new_uid != ctx->creds.euid) return -E_PERM;
+      if (new_gid != 0xffffffffu && !ayana_creds_in_group(&ctx->creds, new_gid)) return -E_PERM;
+    }
+    struct ayana_xattr_meta meta;
+    if (!ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta)) {
+      ayana_memset(&meta, 0, sizeof(meta));
+    }
+    if (new_uid != 0xffffffffu) { meta.uid = new_uid; meta.flags |= AYANA_META_F_HAS_UID; }
+    if (new_gid != 0xffffffffu) { meta.gid = new_gid; meta.flags |= AYANA_META_F_HAS_GID; }
+    ayana_meta_set_path(t->ops->gate, NR_LSETXATTR, real_p, &meta);
+    return 0;
+  }
+
+  if (nr == NR_MKNODAT) {
+    uint32_t mode = (uint32_t)args[2];
+    uint32_t ftype = mode & 0170000u;
+    if (ftype == 0020000u || ftype == 0060000u) {
+      if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_MKNOD)) return -E_PERM;
+      long fd = t->ops->gate(NR_OPENAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                             O_WRONLY_VAL | O_CREAT_VAL | O_EXCL_VAL | O_CLOEXEC_VAL,
+                             0600, 0, 0);
+      if (fd < 0) return fd;
+      uint64_t dev = (uint64_t)args[3];
+      struct ayana_xattr_meta meta;
+      ayana_memset(&meta, 0, sizeof(meta));
+      meta.flags = AYANA_META_F_HAS_UID | AYANA_META_F_HAS_GID |
+                   AYANA_META_F_HAS_MODE | AYANA_META_F_HAS_RDEV;
+      meta.uid = ctx->creds.fsuid;
+      meta.gid = ctx->creds.fsgid;
+      meta.mode = mode;
+      meta.rdev_major = (uint32_t)(((dev >> 8) & 0xfffu) | ((dev >> 32) & 0xfffff000u));
+      meta.rdev_minor = (uint32_t)((dev & 0xffu) | ((dev >> 12) & 0xffffff00u));
+      ayana_meta_set_fd(t->ops->gate, NR_FSETXATTR, (int)fd, &meta);
+      t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+      return 0;
+    }
+    return t->ops->gate(NR_MKNODAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                        args[2], args[3], 0, 0);
+  }
+
+  if (nr == NR_FACCESSAT || nr == NR_FACCESSAT2) {
+    uint8_t st[160];
+    long sr = t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                           (long)(uintptr_t)st, 0, 0, 0);
+    if (sr < 0) return sr;
+    uint32_t want = (uint32_t)args[2] & 7u;
+    if (want == 0u) return 0; /* F_OK */
+    struct ayana_xattr_meta meta;
+    int has_m = (!is_shared_storage) ? ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta) : 0;
+    ayana_stat_patch_aarch64(st, ctx->creds.real_uid, ctx->creds.real_gid,
+                             has_m ? &meta : NULL, is_shared_storage);
+    uint32_t fuid = 0u, fgid = 0u, fmode = 0u;
+    ayana_memcpy(&fuid, st + STAT_UID_OFF, 4u);
+    ayana_memcpy(&fgid, st + STAT_GID_OFF, 4u);
+    ayana_memcpy(&fmode, st + STAT_MODE_OFF, 4u);
+    return ayana_dac_check(&ctx->creds, fuid, fgid, fmode, want);
+  }
+
+  return -E_NOSYS;
+}
+
+static __attribute__((noinline))
+long handle_stat_path(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                      long nr, const char *real_p, int is_shared_storage,
+                      const long args[6]) {
+  if (nr == NR_NEWFSTATAT) {
+    uint8_t st[160];
+    long r = t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                          (long)(uintptr_t)st, args[3], 0, 0);
+    if (r < 0) return r;
+    struct ayana_xattr_meta meta;
+    int has_m = (!is_shared_storage) ? ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta) : 0;
+    ayana_stat_patch_aarch64(st, ctx->creds.real_uid, ctx->creds.real_gid,
+                             has_m ? &meta : NULL, is_shared_storage);
+    long cr = t->ops->copy_to_user((void *)(uintptr_t)args[2], st, STAT_SIZE_BYTES);
+    return cr < 0 ? cr : 0;
+  }
+  if (nr == NR_STATX) {
+    uint8_t sx[STATX_SIZE_BYTES];
+    long r = t->ops->gate(NR_STATX, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                          args[2], args[3], (long)(uintptr_t)sx, 0);
+    if (r < 0) return r;
+    struct ayana_xattr_meta meta;
+    int has_m = (!is_shared_storage) ? ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta) : 0;
+    ayana_statx_patch(sx, ctx->creds.real_uid, ctx->creds.real_gid,
+                      has_m ? &meta : NULL, is_shared_storage);
+    long cr = t->ops->copy_to_user((void *)(uintptr_t)args[4], sx, STATX_SIZE_BYTES);
+    return cr < 0 ? cr : 0;
+  }
+  return -E_NOSYS;
 }
 
 /* Table-driven path syscall translator (principle 7: driven by ayana_syscalls_aarch64). */
@@ -1082,7 +1494,7 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   long x[6];
   for (int i = 0; i < 6; i++) x[i] = args[i];
 
-  /* Fast dedicated handling for openat / openat2. */
+  /* Fast dedicated handling for openat / openat2 (+ non-root DAC check + disk mode rule). */
   if (nr == NR_OPENAT || nr == NR_OPENAT2) {
     long pr = t->ops->copy_str_from_user(sc->tmp, (const char *)(uintptr_t)args[1], sizeof(sc->tmp));
     if (pr < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return pr; }
@@ -1095,8 +1507,57 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
       oflags = how.flags;
       omode = how.mode;
     }
-    long fd = ayana_mount_open(&ctx->mount, args[0], sc->tmp, oflags, omode,
+
+    uint32_t disk_mode = (uint32_t)omode;
+    int need_xattr_mode = 0;
+    if ((oflags & (uint64_t)O_CREAT_VAL) != 0ULL) {
+      need_xattr_mode = ayana_disk_mode_for_virt((uint32_t)omode, 0, &disk_mode);
+    }
+
+    /* Non-root virtual DAC check on existing target file (3.2). */
+    if (ctx->creds.euid != 0u && !ayana_creds_has_cap(&ctx->creds, AYANA_CAP_DAC_OVERRIDE)) {
+      struct ayana_mount_match dm;
+      const char *chk_p = sc->tmp;
+      int is_ss = 0;
+      if (ctx->mount.active_ns) {
+        if (ayana_mount_resolve_at(&ctx->mount, args[0], sc->tmp, sc, &dm, t->ops->gate, &g_mnt_nrs) > 0) {
+          chk_p = sc->real;
+          is_ss = (dm.flags & AYANA_MNT_F_SHARED_STORAGE) ? 1 : 0;
+        }
+      }
+      uint8_t *st = (uint8_t *)sc->cwd; /* 1024 B arena scratch */
+      if (t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)chk_p,
+                       (long)(uintptr_t)st, 0, 0, 0) == 0) {
+        struct ayana_xattr_meta meta;
+        int hm = (!is_ss) ? ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, chk_p, &meta) : 0;
+        ayana_stat_patch_aarch64(st, ctx->creds.real_uid, ctx->creds.real_gid,
+                                 hm ? &meta : NULL, is_ss);
+        uint32_t fuid = 0u, fgid = 0u, fmode = 0u;
+        ayana_memcpy(&fuid, st + STAT_UID_OFF, 4u);
+        ayana_memcpy(&fgid, st + STAT_GID_OFF, 4u);
+        ayana_memcpy(&fmode, st + STAT_MODE_OFF, 4u);
+        uint32_t acc = (uint32_t)(oflags & 3ULL);
+        uint32_t want = (acc == 0u) ? 4u : ((acc == 1u) ? 2u : 6u);
+        if (ayana_dac_check(&ctx->creds, fuid, fgid, fmode, want) < 0) {
+          ayana_arena_free(ar, sc, sizeof(*sc));
+          return -E_ACCES;
+        }
+      }
+    }
+
+    long fd = ayana_mount_open(&ctx->mount, args[0], sc->tmp, oflags, (uint64_t)disk_mode,
                                sc, t->ops->gate, &g_mnt_nrs);
+    if (fd >= 0 && (oflags & (uint64_t)O_CREAT_VAL) != 0ULL &&
+        (need_xattr_mode || ctx->creds.fsuid != 0u || ctx->creds.fsgid != 0u)) {
+      struct ayana_xattr_meta meta;
+      if (!ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, (int)fd, &meta)) {
+        ayana_memset(&meta, 0, sizeof(meta));
+        if (ctx->creds.fsuid != 0u) { meta.uid = ctx->creds.fsuid; meta.flags |= AYANA_META_F_HAS_UID; }
+        if (ctx->creds.fsgid != 0u) { meta.gid = ctx->creds.fsgid; meta.flags |= AYANA_META_F_HAS_GID; }
+        if (need_xattr_mode) { meta.mode = (uint32_t)omode & 07777u; meta.flags |= AYANA_META_F_HAS_MODE; }
+        if (meta.flags != 0u) ayana_meta_set_fd(t->ops->gate, NR_FSETXATTR, (int)fd, &meta);
+      }
+    }
     ayana_arena_free(ar, sc, sizeof(*sc));
     if (fd >= 0 && ayana_fd_check_new(&ctx->fd_policy, fd) < 0) {
       t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
@@ -1115,12 +1576,26 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     long pr = t->ops->copy_str_from_user(sc->tmp, (const char *)(uintptr_t)args[1], sizeof(sc->tmp));
     if (pr < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return pr; }
     if (sc->tmp[0] == '\0') {
+      if (nr == NR_NEWFSTATAT) {
+        ayana_arena_free(ar, sc, sizeof(*sc));
+        long fargs[6] = { args[0], args[2], 0, 0, 0, 0 };
+        return handle_fd_meta(t, ctx, NR_FSTAT, fargs);
+      }
+      uint8_t *sx = (uint8_t *)sc->real;
+      long r = t->ops->gate(NR_STATX, args[0], args[1], args[2], args[3], (long)(uintptr_t)sx, 0);
+      if (r == 0) {
+        struct ayana_xattr_meta meta;
+        int hm = ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, (int)args[0], &meta);
+        ayana_statx_patch(sx, ctx->creds.real_uid, ctx->creds.real_gid, hm ? &meta : NULL, 0);
+        long cr = t->ops->copy_to_user((void *)(uintptr_t)args[4], sx, STATX_SIZE_BYTES);
+        if (cr < 0) r = cr;
+      }
       ayana_arena_free(ar, sc, sizeof(*sc));
-      return t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
+      return r;
     }
   }
 
-  /* Translate up to 2 path arguments via mount table into a second buffer if needed. */
+  /* Translate up to 2 path arguments via mount table. */
   struct ayana_mount_scratch *sc2 = NULL;
   struct ayana_mount_match m[2];
   ayana_memset(m, 0, sizeof(m));
@@ -1128,7 +1603,6 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   for (int i = 0; i < 2; i++) {
     int pa = d->path_arg[i];
     if (pa < 0) continue;
-    /* symlinkat(target, newdirfd, linkpath): never rewrite symlink target (3.1). */
     if (nr == NR_SYMLINKAT && i == 0) continue;
 
     const char *up = (const char *)(uintptr_t)args[pa];
@@ -1163,27 +1637,17 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
         return rc;
       }
 
-      /* Refuse removing or renaming an active mount point (4.6). */
       if ((nr == NR_UNLINKAT || nr == NR_RENAMEAT || nr == NR_RENAMEAT2) &&
           ayana_mount_is_mountpoint(&ctx->mount, cur->virt)) {
         if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
         ayana_arena_free(ar, sc, sizeof(*sc));
         return -E_BUSY;
       }
-      /* Shared storage (/sdcard) vfat-like semantics (3.1). */
-      if ((m[i].flags & AYANA_MNT_F_SHARED_STORAGE) != 0u) {
-        if (nr == NR_SYMLINKAT) {
-          if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
-          ayana_arena_free(ar, sc, sizeof(*sc));
-          return -E_PERM;
-        }
-        if (nr == NR_FCHMODAT || nr == NR_FCHMODAT2 || nr == NR_FCHOWNAT) {
-          if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
-          ayana_arena_free(ar, sc, sizeof(*sc));
-          return 0;
-        }
+      if ((m[i].flags & AYANA_MNT_F_SHARED_STORAGE) != 0u && nr == NR_SYMLINKAT) {
+        if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
+        ayana_arena_free(ar, sc, sizeof(*sc));
+        return -E_PERM;
       }
-      /* Read-only mount check for disk-modifying syscalls. */
       if ((m[i].flags & AYANA_MNT_F_RDONLY) != 0u && (d->flags & AYANA_SCF_DISK_MOD) != 0u) {
         if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
         ayana_arena_free(ar, sc, sizeof(*sc));
@@ -1192,16 +1656,27 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
 
       x[pa] = (long)(uintptr_t)cur->real;
       if (da >= 0) x[da] = AT_FDCWD_VAL;
+    } else {
+      x[pa] = (long)(uintptr_t)cur->tmp;
     }
   }
 
-  long r = t->ops->gate(nr, x[0], x[1], x[2], x[3], x[4], x[5]);
+  const char *p0 = (const char *)(uintptr_t)x[d->path_arg[0]];
+  int ss0 = (m[0].flags & AYANA_MNT_F_SHARED_STORAGE) ? 1 : 0;
+  long r;
 
-  /* Hardlink fallback copy on Android app storage (EACCES / EPERM). */
-  if (nr == NR_LINKAT && (r == -E_ACCES || r == -E_PERM)) {
-    const char *old_p = (const char *)(uintptr_t)x[1];
-    const char *new_p = (const char *)(uintptr_t)x[3];
-    r = emu_hardlink_copy(t, sc, old_p, new_p, x[4]);
+  if (nr == NR_FCHMODAT || nr == NR_FCHMODAT2 || nr == NR_FCHOWNAT ||
+      nr == NR_MKNODAT || nr == NR_FACCESSAT || nr == NR_FACCESSAT2) {
+    r = handle_path_meta_ops(t, ctx, nr, p0, ss0, args);
+  } else if (nr == NR_NEWFSTATAT || nr == NR_STATX) {
+    r = handle_stat_path(t, ctx, nr, p0, ss0, args);
+  } else {
+    r = t->ops->gate(nr, x[0], x[1], x[2], x[3], x[4], x[5]);
+    if (nr == NR_LINKAT && (r == -E_ACCES || r == -E_PERM)) {
+      const char *old_p = (const char *)(uintptr_t)x[1];
+      const char *new_p = (const char *)(uintptr_t)x[3];
+      r = emu_hardlink_copy(t, sc, old_p, new_p, x[4]);
+    }
   }
 
   if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
@@ -1237,6 +1712,15 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     return handle_execve(t, ctx, nr, args);
   }
 
+  /* User and PID namespace syscalls (3.2, 3.3). */
+  if (ctx) {
+    int handled = 0;
+    long ur = handle_user_ns_syscalls(t, ctx, nr, args, &handled);
+    if (handled) return ur;
+    long pr = handle_pid_ns_syscalls(t, ctx, nr, args, &handled);
+    if (handled) return pr;
+  }
+
   /* Mount namespace operations & reverse path translations (3.1, 4.6). */
   if (ctx) {
     if (nr == NR_GETCWD) return handle_getcwd(t, ctx, args);
@@ -1244,18 +1728,23 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     if (nr == NR_MOUNT || nr == NR_UMOUNT2) return handle_mount_umount(t, ctx, nr, args);
     if (nr == NR_CHROOT) return handle_chroot(t, ctx, args);
     if (nr == NR_UNSHARE) return handle_unshare(ctx, (uint64_t)args[0]);
+    if (nr == NR_FSTAT || nr == NR_FCHMOD || nr == NR_FCHOWN) {
+      return handle_fd_meta(t, ctx, nr, args);
+    }
   }
 
-  /* Virtual UTS and Time namespaces (3.4). */
+  /* Virtual UTS and Time namespaces (3.4) -- gated by real virtual capabilities. */
   if (nr == NR_UNAME) {
     return handle_uname(t, ctx, (void *)(uintptr_t)args[0]);
   }
   if (ctx) {
     if (nr == NR_SETHOSTNAME) {
-      return ayana_uts_sethostname(&ctx->uts, t, (const void *)(uintptr_t)args[0], args[1], 1);
+      return ayana_uts_sethostname(&ctx->uts, t, (const void *)(uintptr_t)args[0], args[1],
+                                   ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN));
     }
     if (nr == NR_SETDOMAINNAME) {
-      return ayana_uts_setdomainname(&ctx->uts, t, (const void *)(uintptr_t)args[0], args[1], 1);
+      return ayana_uts_setdomainname(&ctx->uts, t, (const void *)(uintptr_t)args[0], args[1],
+                                     ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_ADMIN));
     }
     if (nr == NR_CLOCK_GETTIME) {
       return ayana_time_clock_gettime(t, &ctx->time_ns, (int)args[0],
@@ -1267,7 +1756,9 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     }
     if (nr == NR_CLOCK_SETTIME) {
       long sr = ayana_time_clock_settime(t, &ctx->time_ns, (int)args[0],
-                                         (const void *)(uintptr_t)args[1], 1, NR_CLOCK_GETTIME);
+                                         (const void *)(uintptr_t)args[1],
+                                         ayana_creds_has_cap(&ctx->creds, AYANA_CAP_SYS_TIME),
+                                         NR_CLOCK_GETTIME);
       if (sr == 0) sync_time_cond_flag(t, ctx);
       return sr;
     }

@@ -18,6 +18,8 @@
 #include "ayana/engine.h"
 #include "ayana/engine_min.h"
 #include "ayana/mount.h"
+#include "ayana/ns_pid.h"
+#include "ayana/ns_user.h"
 #include "ayana/ns_uts_time.h"
 #include "ayana/fd_policy.h"
 #include "ayana/filter.h"
@@ -75,6 +77,8 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define NR_RT_SIGPROCMASK 135
 #define NR_PRCTL          167
 #define NR_GETPID         172
+#define NR_GETUID         174
+#define NR_GETGID         176
 #define NR_GETTID         178
 #define NR_MUNMAP         215
 #define NR_CLONE          220
@@ -622,6 +626,8 @@ void ayana_rt_main(uint64_t *orig_sp) {
   const char *state_path = NULL;
   uint32_t keeper_len = 0u;
   int32_t root_fd = -1;
+  int as_pid1 = 0;
+  uint32_t init_virt_uid = 0u;
   int argi = 0;
 
   if (from_token) {
@@ -654,6 +660,15 @@ void ayana_rt_main(uint64_t *orig_sp) {
         size_t hn = ayana_strnlen(argv[argi + 1], sizeof(g_init_hostname) - 1u);
         ayana_memcpy(g_init_hostname, argv[argi + 1], hn);
         g_init_hostname[hn] = '\0';
+        argi += 2;
+      } else if (ayana_strcmp(argv[argi], "--pid1") == 0) {
+        as_pid1 = 1;
+        argi++;
+      } else if (ayana_strcmp(argv[argi], "--uid") == 0 && argi + 1 < argc) {
+        const char *us = argv[argi + 1];
+        uint32_t uv = 0u;
+        while (*us >= '0' && *us <= '9') { uv = uv * 10u + (uint32_t)(*us - '0'); us++; }
+        init_virt_uid = uv;
         argi += 2;
       } else if (ayana_strcmp(argv[argi], "--state") == 0 && argi + 1 < argc) {
         state_path = argv[argi + 1];
@@ -788,9 +803,14 @@ void ayana_rt_main(uint64_t *orig_sp) {
   t->arena = &slot0->arena;
   t->page_size = (uint32_t)page_size;
   t->pid_real = (uint32_t)ayana_gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
-  t->pid_virt = (from_token && g_init_tok.pid_virt != 0u) ? g_init_tok.pid_virt : t->pid_real;
+  t->pid_virt = (from_token && g_init_tok.pid_virt != 0u)
+                    ? g_init_tok.pid_virt
+                    : (as_pid1 ? 1u : t->pid_real);
   t->tid_real = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
-  t->tid_virt = t->tid_real;
+  t->tid_virt = (t->pid_virt == 1u) ? 1u : t->tid_real;
+  if (t->pid_virt == 1u) {
+    ayana_pid_enable_subreaper(ayana_gate, NR_PRCTL);
+  }
 
   ayana_memset(&g_init_scfg, 0, sizeof(g_init_scfg));
   g_init_scfg.pool = &g_alloc_pool;
@@ -820,6 +840,23 @@ void ayana_rt_main(uint64_t *orig_sp) {
   g_init_scfg.time_mono_off_ns = from_token ? g_init_tok.time_mono_off_ns : 0;
   g_init_scfg.time_boot_off_ns = from_token ? g_init_tok.time_boot_off_ns : 0;
   g_init_scfg.time_real_off_ns = from_token ? g_init_tok.time_real_off_ns : 0;
+  g_init_scfg.real_uid = (uint32_t)ayana_gate(NR_GETUID, 0, 0, 0, 0, 0, 0);
+  g_init_scfg.real_gid = (uint32_t)ayana_gate(NR_GETGID, 0, 0, 0, 0, 0, 0);
+  g_init_scfg.has_tok_creds = (uint32_t)from_token;
+  g_init_scfg.ruid = from_token ? g_init_tok.ruid : init_virt_uid;
+  g_init_scfg.euid = from_token ? g_init_tok.euid : init_virt_uid;
+  g_init_scfg.suid = from_token ? g_init_tok.suid : init_virt_uid;
+  g_init_scfg.fsuid = from_token ? g_init_tok.fsuid : init_virt_uid;
+  g_init_scfg.rgid = from_token ? g_init_tok.rgid : init_virt_uid;
+  g_init_scfg.egid = from_token ? g_init_tok.egid : init_virt_uid;
+  g_init_scfg.sgid = from_token ? g_init_tok.sgid : init_virt_uid;
+  g_init_scfg.fsgid = from_token ? g_init_tok.fsgid : init_virt_uid;
+  g_init_scfg.cap_eff = from_token ? g_init_tok.cap_eff : 0ULL;
+  g_init_scfg.cap_prm = from_token ? g_init_tok.cap_prm : 0ULL;
+  g_init_scfg.cap_inh = from_token ? g_init_tok.cap_inh : 0ULL;
+  g_init_scfg.ppid_virt = from_token ? g_init_tok.ppid_virt : 0u;
+  g_init_scfg.pgid_virt = from_token ? g_init_tok.pgid_virt : t->pid_virt;
+  g_init_scfg.sid_virt = from_token ? g_init_tok.sid_virt : t->pid_virt;
   g_init_scfg.keeper_sock_path = g_init_keeper_sock;
   g_init_scfg.keeper_sock_len = keeper_len;
   g_init_scfg.shstate_fd = shstate_fd;

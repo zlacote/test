@@ -34,6 +34,15 @@ struct ayana_min_setup_cfg {
   int64_t  time_mono_off_ns;
   int64_t  time_boot_off_ns;
   int64_t  time_real_off_ns;
+  uint32_t real_uid;
+  uint32_t real_gid;
+  uint32_t has_tok_creds;
+  uint32_t ruid, euid, suid, fsuid;
+  uint32_t rgid, egid, sgid, fsgid;
+  uint64_t cap_eff, cap_prm, cap_inh;
+  uint32_t ppid_virt;
+  uint32_t pgid_virt;
+  uint32_t sid_virt;
   const char *keeper_sock_path;
   uint32_t keeper_sock_len;
   int32_t  shstate_fd;
