@@ -76,6 +76,10 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 #define NR_RT_SIGACTION   134
 #define NR_RT_SIGPROCMASK 135
 #define NR_PRCTL          167
+#define NR_SOCKET         198
+#define NR_CONNECT        203
+#define NR_SENDTO         206
+#define NR_RECVFROM       207
 #define NR_GETPID         172
 #define NR_GETUID         174
 #define NR_GETGID         176
@@ -128,6 +132,41 @@ static char g_init_root_real[AYANA_TOKEN_PATH_MAX];
 static char g_init_root_kreal[AYANA_TOKEN_PATH_MAX];
 static char g_init_hostname[AYANA_UTS_NAME_LEN];
 static char g_init_keeper_sock[AYANA_TOKEN_SOCK_MAX];
+static uint32_t g_init_keeper_sock_len;
+static __attribute__((noinline))
+void rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op) {
+  if (!slot || g_init_keeper_sock_len == 0u) return;
+  struct ayana_keeper_syscalls knrs = {
+      NR_SOCKET, NR_CONNECT, NR_SENDTO, NR_RECVFROM, NR_CLOSE,
+  };
+  if (ayana_keeper_conn_connect(&slot->keeper, g_init_keeper_sock, g_init_keeper_sock_len,
+                                ayana_gate, &knrs) == 0) {
+    /* Park keeper connection fd in the reserved descriptor range [floor+8..floor+63]
+     * so user close()/close_range()/RLIMIT_NOFILE can never touch it (4.5, B13). */
+    uint64_t floor = slot->thread.header ? slot->thread.header->reserved_fd_floor : 0u;
+    if (floor > 0u) {
+      long dst = (long)(floor + AYANA_RFD_KEEPER_BASE + (slot->index % 56u));
+      if (slot->keeper.fd != dst &&
+          ayana_gate(NR_DUP3, slot->keeper.fd, dst, O_CLOEXEC_VAL, 0, 0, 0) >= 0) {
+        ayana_gate(NR_CLOSE, slot->keeper.fd, 0, 0, 0, 0, 0);
+        slot->keeper.fd = (int32_t)dst;
+      }
+    }
+    slot->thread.keeper_conn = &slot->keeper;
+    if (op != 0u) {
+      struct ayana_keeper_req req;
+      struct ayana_keeper_rep rep;
+      ayana_memset(&req, 0, sizeof(req));
+      ayana_memset(&rep, 0, sizeof(rep));
+      req.op = op;
+      req.pid_real = slot->thread.pid_real;
+      req.tid_real = slot->thread.tid_real;
+      req.pid_virt = slot->thread.pid_virt;
+      ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+    }
+  }
+}
+
 static struct ayana_mount_table g_init_mt;
 static struct ayana_mount_scratch g_init_msc;
 
@@ -244,6 +283,10 @@ uint64_t ayana_thread_child_start(struct ayana_thread_slot *slot) {
   struct ayana_thread *t = &slot->thread;
   t->tid_real = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
   t->tid_virt = t->tid_real;
+  t->keeper_conn = NULL;
+  if (!t->is_vfork_child && g_init_keeper_sock_len > 0u) {
+    rt_connect_and_register_keeper(slot, 0u);
+  }
   if (t->is_vfork_child) {
     t->pid_real = (uint32_t)ayana_gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
     t->pid_virt = t->pid_real;
@@ -329,15 +372,19 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
 
   /* Case B: fork (no CLONE_VM) -- CoW address space; clean up vanished threads in child. */
   long r = t->ops->gate(NR_CLONE, args[0], 0, args[2], args[3], args[4], 0);
-  if (r == 0) {
+  if (r > 0) {
+    ayana_min_record_child(t, (uint32_t)r);
+  } else if (r == 0) {
     ayana_stacks_post_fork(&g_stack_pool, slot);
     ayana_keeper_conn_close(&slot->keeper, t->ops->gate, NR_CLOSE);
+    t->keeper_conn = NULL;
     t->pid_real = (uint32_t)t->ops->gate(NR_GETPID, 0, 0, 0, 0, 0, 0);
     t->pid_virt = t->pid_real;
     t->tid_real = (uint32_t)t->ops->gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
     t->tid_virt = t->tid_real;
     t->is_vfork_child = 0u;
     ayana_min_post_fork(t, t->tid_real);
+    rt_connect_and_register_keeper(slot, AYANA_KOP_PROC_FORK);
     slot->sig.deferred_head = 0u;
     slot->sig.deferred_tail = 0u;
     slot->sig.deferred_count = 0u;
@@ -866,8 +913,13 @@ void ayana_rt_main(uint64_t *orig_sp) {
 
   ayana_engine_init(t, -1);
   ayana_min_engine_setup(t, &g_init_scfg);
+  g_init_keeper_sock_len = keeper_len;
   if (shstate_fd >= 0) {
     ayana_min_attach_shstate(t, shstate_fd, page_size);
+  }
+  if (keeper_len > 0u) {
+    rt_connect_and_register_keeper(slot0, from_token ? AYANA_KOP_PROC_EXEC : AYANA_KOP_PROC_FORK);
+    if (from_token) ayana_min_set_vfd_active(t);
   }
   ayana_dispatch_fill(own_tbl, t->cond_flags, &g_platform_blocked, &g_init_scfg.disp_targets);
   ayana_dispatch_fill_doorbell(bell_tbl, hdr->doorbell_entry);

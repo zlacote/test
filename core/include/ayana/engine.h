@@ -52,6 +52,7 @@ struct ayana_thread {
   uint64_t user_sp;
   void *sig_state;
   void *arena;
+  void *keeper_conn;
   uint32_t cond_flags;
   uint32_t tid_real;
   uint32_t tid_virt;

@@ -8,6 +8,7 @@ on:
       - 'launcher/**'
       - 'probe/**'
       - 'core/**'
+      - 'keeper/**'
       - 'tests/**'
       - 'tools/**'
       - '.github/workflows/apk.yml'

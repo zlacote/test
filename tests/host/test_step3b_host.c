@@ -286,10 +286,96 @@ static void test_step3a_anomaly_fixes(void) {
         ayana_engine_syscall(&t, 112, a_settime, 0) == -EPERM);
 }
 
+
+static int g_xattr_unlink_called = 0;
+
+static long mock_noxattr_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+  (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+  if (nr == 6 /* NR_LSETXATTR */ || nr == 7 /* NR_FSETXATTR */) return -EOPNOTSUPP;
+  if (nr == 9 /* NR_LGETXATTR */ || nr == 10 /* NR_FGETXATTR */) return -ENODATA;
+  if (nr == 79 /* NR_NEWFSTATAT */) {
+    uint8_t *st = (uint8_t *)(uintptr_t)a2;
+    memset(st, 0, 128);
+    uint32_t m = 0100644u;
+    memcpy(st + 16, &m, 4);
+    memcpy(st + 24, &m, 4);
+    return 0;
+  }
+  if (nr == 53 /* NR_FCHMODAT */) return 0;
+  if (nr == 56 /* NR_OPENAT */) return 42;
+  if (nr == 57 /* NR_CLOSE */) return 0;
+  if (nr == 35 /* NR_UNLINKAT */) { g_xattr_unlink_called++; return 0; }
+  return 0;
+}
+
+static const struct ayana_runtime_ops g_noxattr_ops = {
+    .gate = mock_noxattr_gate,
+    .copy_from_user = host_copy_from,
+    .copy_to_user = host_copy_to,
+    .copy_str_from_user = host_copy_str,
+};
+
+static void test_step3b_anomalies_ab(void) {
+  /* Anomaly A: standalone mode kill/v2r must NEVER forward unknown foreign PIDs! */
+  struct ayana_pid_state ps;
+  ayana_pid_init(&ps, 1000u, 1000u, 1u, 1000u, 1000u);
+  check("fixA: v2r unknown pid without shstate -> 0", ayana_pid_v2r(&ps, NULL, 99999u) == 0u);
+  ayana_pid_record_local_child(&ps, 1001u);
+  check("fixA: v2r recorded local child -> 1001", ayana_pid_v2r(&ps, NULL, 1001u) == 1001u);
+
+  struct ayana_thread tk;
+  memset(&tk, 0, sizeof(tk));
+  tk.ops = &g_kill_ops;
+  g_kill_count = 0;
+  check("fixA: standalone kill(foreign pid 99999) -> ESRCH (0 gate calls)",
+        ayana_pid_kill(&tk, &ps, NULL, 99999, 15, 0u, 1, 129) == -ESRCH && g_kill_count == 0);
+  check("fixA: standalone kill(local child 1001) -> 0",
+        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, 1, 129) == 0 &&
+        g_kill_count == 1 && g_kill_targets[0] == 1001L);
+  ayana_pid_forget_local_child(&ps, 1001u);
+  check("fixA: forgotten child kill -> ESRCH",
+        ayana_pid_kill(&tk, &ps, NULL, 1001, 15, 0u, 1, 129) == -ESRCH);
+
+  /* Anomaly B: xattr write failures must NOT return silent 0, and mknodat must unlink. */
+  static uint8_t pbuf[262144] __attribute__((aligned(16)));
+  struct ayana_alloc_pool pool;
+  struct ayana_arena arena;
+  ayana_alloc_pool_init(&pool, pbuf, sizeof(pbuf));
+  ayana_arena_init(&arena, &pool);
+
+  struct ayana_thread tx;
+  memset(&tx, 0, sizeof(tx));
+  tx.ops = &g_noxattr_ops;
+  tx.arena = &arena;
+  tx.page_size = 4096u;
+  struct ayana_min_setup_cfg scfg;
+  memset(&scfg, 0, sizeof(scfg));
+  scfg.pool = &pool;
+  scfg.arena = &arena;
+  scfg.brk_base = 0x20000000ULL;
+  scfg.real_nofile_max = 4096u;
+  scfg.init_nofile_cur = 1024u;
+  scfg.init_dumpable = 1u;
+  ayana_min_engine_setup(&tx, &scfg);
+
+  const char *f = "/tmp/fake_noxattr";
+  long a_mod[6] = { -100, (long)(uintptr_t)f, 0440, 0, 0, 0 };
+  long a_own[6] = { -100, (long)(uintptr_t)f, 1000, 1000, 0, 0 };
+  long a_mkn[6] = { -100, (long)(uintptr_t)f, 0020666, (1L << 8) | 3L, 0, 0 };
+  check("fixB: fchmodat(0440) without xattr -> -EOPNOTSUPP",
+        ayana_engine_syscall(&tx, 53, a_mod, 0) == -EOPNOTSUPP);
+  check("fixB: fchownat without xattr -> -EOPNOTSUPP",
+        ayana_engine_syscall(&tx, 54, a_own, 0) == -EOPNOTSUPP);
+  g_xattr_unlink_called = 0;
+  check("fixB: mknodat without xattr -> -EOPNOTSUPP + unlinks placeholder",
+        ayana_engine_syscall(&tx, 33, a_mkn, 0) == -EOPNOTSUPP && g_xattr_unlink_called == 1);
+}
+
 int main(void) {
   test_user_creds_and_dac();
   test_pid_ns_and_kill_scoping();
   test_step3a_anomaly_fixes();
+  test_step3b_anomalies_ab();
   printf("  step3b_host: %d checks, %d failures\n", g_checks, g_failures);
   printf("test_step3b_host: %s\n", g_failures == 0 ? "OK" : "FAIL");
   return g_failures == 0 ? 0 : 1;

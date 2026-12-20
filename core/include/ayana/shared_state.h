@@ -30,7 +30,11 @@ enum ayana_shstate_table_id {
 #define AYANA_SHPROC_F_ZOMBIE     (1u << 1)
 #define AYANA_SHPROC_F_TRANSLATED (1u << 2)
 #define AYANA_SHPROC_F_TRACED     (1u << 3)
-#define AYANA_SHPROC_F_SUBREAPER  (1u << 4)
+#define AYANA_SHPROC_F_SUBREAPER     (1u << 4)
+#define AYANA_SHPROC_F_CLEANED       (1u << 5)
+#define AYANA_SHPROC_F_NEEDS_CLEANUP (1u << 6)
+
+#define AYANA_VFD_KIND_GENERATED     1u
 
 struct ayana_sh_proc {
   uint32_t pid_virt;

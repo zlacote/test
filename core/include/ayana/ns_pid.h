@@ -1,7 +1,7 @@
 /*
  * Virtual PID namespace: identity mapping by default, translated PIDs for
  * init (pid 1) and restored processes, real child subreaper for pid 1, and
- * container-scoped multi-process signals (execution-model 3.3).
+ * strictly container-scoped signals (execution-model 3.3).
  *
  * Built freestanding with zero libc, zero external symbols, stack <= 512 B.
  */
@@ -13,6 +13,8 @@
 #include "ayana/engine.h"
 #include "ayana/shared_state.h"
 
+#define AYANA_LOCAL_CHILDREN_MAX 32u
+
 struct ayana_pid_state {
   uint32_t lock;
   uint32_t ns_id;
@@ -23,6 +25,8 @@ struct ayana_pid_state {
   uint32_t ppid_virt;
   uint32_t pgid_virt;
   uint32_t sid_virt;
+  uint32_t local_child_count;
+  uint32_t local_children[AYANA_LOCAL_CHILDREN_MAX];
 };
 
 void ayana_pid_init(struct ayana_pid_state *ps,
@@ -36,10 +40,14 @@ void ayana_pid_post_fork(struct ayana_pid_state *ps,
                          uint32_t new_pid_real,
                          uint32_t new_pid_virt);
 
-/* Make pid 1 a real kernel child subreaper so orphans reparent to it (3.3). */
+void ayana_pid_record_local_child(struct ayana_pid_state *ps, uint32_t child_pid);
+void ayana_pid_forget_local_child(struct ayana_pid_state *ps, uint32_t child_pid);
+
 long ayana_pid_enable_subreaper(ayana_gate_fn gate, long nr_prctl);
 
-/* Translate virtual <-> real PID using local state + shared-state process table. */
+/* Strict virtual -> real PID translation within the caller's namespace.
+ * Returns 0 if `vpid` is unknown or outside the caller's namespace (NEVER
+ * falls back to passing an unverified raw PID to the Android kernel). */
 uint32_t ayana_pid_v2r(const struct ayana_pid_state *ps,
                        const struct ayana_shstate_view *sh,
                        uint32_t vpid);
@@ -70,11 +78,6 @@ long ayana_pid_setsid(struct ayana_pid_state *ps,
                       ayana_gate_fn gate,
                       long nr_setsid);
 
-/* Container-scoped kill(pid, sig) (execution-model 3.3):
- * - pid > 0: translate vpid -> rpid, verify namespace membership if shared state active.
- * - pid == -1 / pid == 0 / pid < -1: NEVER forward raw -1/0/-pgid to Android kernel;
- *   walk container process table, skip init & self for -1, apply virtual uid/cap rules,
- *   and signal each matching target individually. */
 long ayana_pid_kill(struct ayana_thread *t,
                     const struct ayana_pid_state *ps,
                     const struct ayana_shstate_view *sh,

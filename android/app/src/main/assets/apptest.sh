@@ -16,6 +16,8 @@ STEP2B="$LIB/libayanastep2b.so"
 STEP2C="$LIB/libayanastep2c.so"
 STEP3A="$LIB/libayanastep3a.so"
 STEP3B="$LIB/libayanastep3b.so"
+STEP4="$LIB/libayanastep4.so"
+KEEPER="$LIB/libayanakeeper.so"
 LD="$R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 LP="$R/usr/lib/aarch64-linux-gnu"
 # The lib dir path contains "=" (/data/app/~~xxx==/...), which env(1) would
@@ -26,7 +28,7 @@ ln -sf "$RUN" "$RUNL"
 RTL="$HOME/ayana-rt"
 ln -sf "$RT" "$RTL"
 AYANA_ENGINE_CHILD_PIDFILE="$HOME/engine-child.pid"
-export RUN RUNL RTL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A STEP2B STEP2C STEP3A STEP3B FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
+export RUN RUNL RTL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A STEP2B STEP2C STEP3A STEP3B STEP4 KEEPER FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -68,6 +70,18 @@ run '$TO env -i HOME=/root TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/loca
 sec "0g. milestone 1 step 3b (user ns, caps, xattr meta, DAC, pid 1, scoped kill)"
 cp "$STEP3B" "$R/tmp/step3b" && chmod 755 "$R/tmp/step3b"
 run '$TO "$RTL" --root "$R" --pid1 --census 289,290,292,451 /tmp/step3b' 40
+
+sec "0h. milestone 1 step 4 (keeper daemon, shared state, generated /proc VFDs)"
+cp "$STEP4" "$R/tmp/step4" && chmod 755 "$R/tmp/step4"
+KDIR="$HOME/keeper-test"; mkdir -p "$KDIR"; rm -f "$KDIR/keeper.lock" "$KDIR/state"
+KSOCK="@ayana-dev-keeper-$$"
+"$KEEPER" --lock "$KDIR/keeper.lock" --state "$KDIR/state" --sock "$KSOCK" &
+KPID=$!
+i=0; while [ $i -lt 40 ] && [ ! -s "$KDIR/state" ]; do sleep 0.05; i=$((i+1)); done
+export KDIR KSOCK
+run '$TO "$RTL" --root "$R" --pid1 --state "$KDIR/state" --keeper "$KSOCK" --census 289,290,292,451 /tmp/step4' 40
+run '$TO env -i HOME=/root TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$RTL" --root "$R" --pid1 --state "$KDIR/state" --keeper "$KSOCK" --hostname ayana-s23 --census 289,290,292,451 /usr/bin/bash -c "cat /proc/uptime; cat /proc/loadavg; head -n 3 /proc/self/status"' 25
+kill "$KPID" 2>/dev/null; wait "$KPID" 2>/dev/null || true
 
 if [ "${RUN_LEGACY:-0}" = "1" ]; then
 
