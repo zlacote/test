@@ -61,6 +61,7 @@ CFLAGS_HOST="-std=c11 -O2 -Wall -Wextra -Werror -Icore/include -Ibuild/gen"
 "$CC" $CFLAGS_HOST tests/host/test_step3b_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step3b_host
 "$CC" $CFLAGS_HOST -pthread -Ikeeper keeper/keeper.c keeper/keeper_main.c build/obj/shared_state.o build/obj/util.o -o build/bin/ayana-keeper
 "$CC" $CFLAGS_HOST tests/host/test_step4_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step4_host
+"$CC" $CFLAGS_HOST tests/host/test_step5_conformance.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step5_conformance
 
 TO=""
 command -v timeout >/dev/null 2>&1 && TO="timeout 60"
@@ -73,3 +74,4 @@ $TO ./build/bin/test_step2c_host
 $TO ./build/bin/test_step3a_host
 $TO ./build/bin/test_step3b_host
 $TO ./build/bin/test_step4_host
+$TO ./build/bin/test_step5_conformance

@@ -107,6 +107,9 @@ echo "libayanart.so built cleanly: 0 undefined symbols"
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
   -mno-outline-atomics -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
   -o "$OUT/libayanastep4.so" tests/host/test_step4_device.c
+"$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
+  -mno-outline-atomics -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
+  -o "$OUT/libayanastep5.so" tests/host/test_step5_device.c
 "$CC" $TGT -std=c11 -O2 -fPIE -pie -pthread -Wall -Wextra -Werror $PAGE \
   -Icore/include -Ikeeper -o "$OUT/libayanakeeper.so" \
   keeper/keeper.c keeper/keeper_main.c build/obj-arm64/shared_state.o build/obj-arm64/util.o

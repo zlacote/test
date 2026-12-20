@@ -288,6 +288,8 @@ static void test_step3a_anomaly_fixes(void) {
 
 
 static int g_xattr_unlink_called = 0;
+static long g_last_wait4_pid = 0;
+static long g_last_waitid_id = 0;
 
 static long mock_noxattr_gate(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
   (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
@@ -303,7 +305,12 @@ static long mock_noxattr_gate(long nr, long a0, long a1, long a2, long a3, long 
     memcpy(st + 24, &m, 4);
     return 0;
   }
+  if (nr == 260 /* NR_WAIT4 */) {
+    g_last_wait4_pid = a0;
+    return 0;
+  }
   if (nr == 95 /* NR_WAITID */) {
+    g_last_waitid_id = a1;
     uint8_t *infop = (uint8_t *)(uintptr_t)a2;
     if (infop) {
       int32_t reaped = (int32_t)a1;
@@ -395,6 +402,28 @@ static void test_step3b_anomalies_ab(void) {
   check("fixA2: waitid succeeds and forgets local child 7777",
         ayana_engine_syscall(&tx, 95, a_wid, 0) == 0 &&
         ayana_engine_syscall(&tx, 129, a_kil, 0) == -ESRCH);
+
+  /* Remark 3: wait4(-vpgid) and waitid(P_PGID, vpgid) translate virtual pgid -> real pgid. */
+  struct ayana_thread tp;
+  memset(&tp, 0, sizeof(tp));
+  tp.ops = &g_noxattr_ops;
+  tp.arena = &arena;
+  tp.page_size = 4096u;
+  tp.pid_real = 4200u;
+  tp.pid_virt = 1u;
+  struct ayana_min_setup_cfg pcfg = scfg;
+  pcfg.pgid_virt = 1u;
+  pcfg.sid_virt = 1u;
+  ayana_min_engine_setup(&tp, &pcfg);
+  long a_w4pg[6] = { -1, 0, 0, 0, 0, 0 }; /* -1 is ANY, stays -1; test 0 and -pgid! */
+  a_w4pg[0] = 0; /* wait4(0) -> caller's real pgid (-4200) */
+  g_last_wait4_pid = 0;
+  ayana_engine_syscall(&tp, 260, a_w4pg, 0);
+  check("fix3: wait4(0) translates virtual pgid 1 -> -4200", g_last_wait4_pid == -4200L);
+  long a_widpg[6] = { 2 /* P_PGID */, 1, (long)(uintptr_t)fake_si, 4, 0, 0 };
+  g_last_waitid_id = 0;
+  ayana_engine_syscall(&tp, 95, a_widpg, 0);
+  check("fix3: waitid(P_PGID, 1) translates virtual pgid 1 -> 4200", g_last_waitid_id == 4200L);
 }
 
 int main(void) {

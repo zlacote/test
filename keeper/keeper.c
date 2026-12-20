@@ -108,7 +108,14 @@ enum trace_cmd_kind {
 struct trace_cmd {
   uint32_t kind;
   uint32_t pid_real;
+  uint32_t seq;
+  uint32_t pad;
   uint64_t robust_head;
+};
+
+struct trace_ack {
+  uint32_t seq;
+  int32_t  status;
 };
 
 struct trace_done_msg {
@@ -170,6 +177,7 @@ struct keeper_ctx {
   int      tdone_pipe[2];
   pthread_t tracer_th;
   int      tracer_started;
+  uint32_t next_tcmd_seq;
 
   struct keeper_proc_slot procs[AYANA_KEEPER_MAX_PROCS];
   struct keeper_vfd_slot  vfds[AYANA_KEEPER_MAX_VFDS];
@@ -295,7 +303,8 @@ static void *tracer_thread_main(void *arg) {
             ack = 0;
           }
         }
-        ssize_t aw = write(k->tack_pipe[1], &ack, sizeof(ack));
+        struct trace_ack amsg = { cmd.seq, ack };
+        ssize_t aw = write(k->tack_pipe[1], &amsg, sizeof(amsg));
         (void)aw;
       } else if (cmd.kind == TCMD_DETACH && cmd.pid_real > 0u) {
         for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
@@ -703,7 +712,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
       int s = register_or_update_proc(k, req.pid_real, req.pid_virt, 0u, 0u, 0u);
       if (s >= 0 && (k->procs[s].flags & AYANA_SHPROC_F_TRACED) != 0u) {
         k->procs[s].flags &= ~(AYANA_SHPROC_F_TRACED | AYANA_SHPROC_F_NEEDS_CLEANUP);
-        struct trace_cmd cmd = { TCMD_DETACH, req.pid_real, 0ULL };
+        struct trace_cmd cmd = { TCMD_DETACH, req.pid_real, 0u, 0u, 0ULL };
         ssize_t w = write(k->tcmd_pipe[1], &cmd, sizeof(cmd));
         (void)w;
         publish_procs_table(k);
@@ -746,12 +755,31 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
         if (s < 0) {
           rep.status = s;
         } else {
-          struct trace_cmd cmd = { TCMD_ATTACH, req.pid_real, req.arg0 };
-          int32_t ack = -EIO;
+          /* Drain any stale ack left over from an earlier timed-out attach. */
+          struct trace_ack stale;
+          while (read(k->tack_pipe[0], &stale, sizeof(stale)) == (ssize_t)sizeof(stale)) {}
+          uint32_t my_seq = ++k->next_tcmd_seq;
+          if (my_seq == 0u) my_seq = ++k->next_tcmd_seq;
+          struct trace_cmd cmd = { TCMD_ATTACH, req.pid_real, my_seq, 0u, req.arg0 };
+          int32_t ack = -ETIMEDOUT;
           if (write(k->tcmd_pipe[1], &cmd, sizeof(cmd)) == (ssize_t)sizeof(cmd)) {
-            struct pollfd apf = { k->tack_pipe[0], POLLIN, 0 };
-            if (poll(&apf, 1, 2000) > 0 && read(k->tack_pipe[0], &ack, sizeof(ack)) == (ssize_t)sizeof(ack)) {
-              /* ack received from tracer thread */
+            struct timespec t_start, t_now;
+            clock_gettime(CLOCK_MONOTONIC, &t_start);
+            for (;;) {
+              clock_gettime(CLOCK_MONOTONIC, &t_now);
+              int64_t elapsed_ms = (t_now.tv_sec - t_start.tv_sec) * 1000LL +
+                                   (t_now.tv_nsec - t_start.tv_nsec) / 1000000LL;
+              int rem_ms = (elapsed_ms >= 2000LL) ? 0 : (int)(2000LL - elapsed_ms);
+              if (rem_ms <= 0) break;
+              struct pollfd apf = { k->tack_pipe[0], POLLIN, 0 };
+              int pr = poll(&apf, 1, rem_ms);
+              if (pr <= 0) break;
+              struct trace_ack amsg;
+              ssize_t ar = read(k->tack_pipe[0], &amsg, sizeof(amsg));
+              if (ar == (ssize_t)sizeof(amsg)) {
+                if (amsg.seq == my_seq) { ack = amsg.status; break; }
+                /* Discard stale ack from a previous seq and keep waiting. */
+              }
             }
           }
           if (ack == 0) {
@@ -1043,7 +1071,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   k.listen_fd = bind_keeper_socket(cfg->sock_path);
   if (k.listen_fd < 0) { rc = k.listen_fd; goto out; }
 
-  if (pipe2(k.tcmd_pipe, O_CLOEXEC) != 0 || pipe2(k.tack_pipe, O_CLOEXEC) != 0 ||
+  if (pipe2(k.tcmd_pipe, O_CLOEXEC) != 0 || pipe2(k.tack_pipe, O_CLOEXEC | O_NONBLOCK) != 0 ||
       pipe2(k.tdone_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
     rc = -errno;
     goto out;
@@ -1101,7 +1129,7 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
 
 out:
   if (k.tracer_started) {
-    struct trace_cmd q = { TCMD_QUIT, 0u, 0ULL };
+    struct trace_cmd q = { TCMD_QUIT, 0u, 0u, 0u, 0ULL };
     ssize_t w = write(k.tcmd_pipe[1], &q, sizeof(q));
     (void)w;
     pthread_join(k.tracer_th, NULL);

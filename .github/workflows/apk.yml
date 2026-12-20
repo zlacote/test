@@ -36,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Host tests (core invariants, BPF simulator, dispatch, step2a, step2b)
+      - name: Host tests & Step 5 conformance (core invariants, steps 1-5)
         run: |
           set -o pipefail
           mkdir -p build_out

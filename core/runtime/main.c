@@ -919,7 +919,7 @@ void ayana_rt_main(uint64_t *orig_sp) {
   }
   if (keeper_len > 0u) {
     rt_connect_and_register_keeper(slot0, from_token ? AYANA_KOP_PROC_EXEC : AYANA_KOP_PROC_FORK);
-    if (from_token) ayana_min_set_vfd_active(t);
+    if (from_token) ayana_min_sync_vfd_cond(t);
   }
   ayana_dispatch_fill(own_tbl, t->cond_flags, &g_platform_blocked, &g_init_scfg.disp_targets);
   ayana_dispatch_fill_doorbell(bell_tbl, hdr->doorbell_entry);

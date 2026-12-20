@@ -17,6 +17,7 @@ STEP2C="$LIB/libayanastep2c.so"
 STEP3A="$LIB/libayanastep3a.so"
 STEP3B="$LIB/libayanastep3b.so"
 STEP4="$LIB/libayanastep4.so"
+STEP5="$LIB/libayanastep5.so"
 KEEPER="$LIB/libayanakeeper.so"
 LD="$R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 LP="$R/usr/lib/aarch64-linux-gnu"
@@ -28,7 +29,7 @@ ln -sf "$RUN" "$RUNL"
 RTL="$HOME/ayana-rt"
 ln -sf "$RT" "$RTL"
 AYANA_ENGINE_CHILD_PIDFILE="$HOME/engine-child.pid"
-export RUN RUNL RTL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A STEP2B STEP2C STEP3A STEP3B STEP4 KEEPER FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
+export RUN RUNL RTL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A STEP2B STEP2C STEP3A STEP3B STEP4 STEP5 KEEPER FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -81,6 +82,69 @@ i=0; while [ $i -lt 40 ] && [ ! -s "$KDIR/state" ]; do sleep 0.05; i=$((i+1)); d
 export KDIR KSOCK
 run '$TO "$RTL" --root "$R" --pid1 --state "$KDIR/state" --keeper "$KSOCK" --census 289,290,292,451 /tmp/step4' 40
 run '$TO env -i HOME=/root TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$RTL" --root "$R" --pid1 --state "$KDIR/state" --keeper "$KSOCK" --hostname ayana-s23 --census 289,290,292,451 /usr/bin/bash -c "cat /proc/uptime; cat /proc/loadavg; head -n 3 /proc/self/status"' 25
+sec "0i. milestone 1 step 5 (conformance, trap-cost measurements, real Debian work)"
+cp "$STEP5" "$R/tmp/step5" && chmod 755 "$R/tmp/step5"
+run '$TO "$RTL" --root "$R" --pid1 --state "$KDIR/state" --keeper "$KSOCK" --census 289,290,292,451 /tmp/step5' 40
+cat > "$R/tmp/bench_step5.sh" <<'BEOF'
+#!/bin/bash
+set -u
+ms() { date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )); }
+
+t0=$(ms)
+for i in 1 2 3 4 5 6 7 8 9 10; do /usr/bin/true; done
+t1=$(ms)
+echo "BENCH 10x_true: $((t1 - t0)) ms"
+
+t0=$(ms)
+ls -lR /usr/share/ >/dev/null 2>&1
+t1=$(ms)
+echo "BENCH ls_lR_usr_share: $((t1 - t0)) ms"
+
+chown _apt:root /var/lib/apt/lists/partial /var/cache/apt/archives/partial 2>/dev/null || true
+t0=$(date +%s)
+apt-get update 2>&1 | tail -n 6
+rc=${PIPESTATUS[0]}
+t1=$(date +%s)
+echo "WORK apt_update: rc=$rc elapsed=$((t1 - t0))s"
+
+t0=$(date +%s)
+apt-get install -y --no-install-recommends python3 git ca-certificates gcc libc6-dev 2>&1 \
+  | grep -vE '^(Get|Selecting|Preparing|Unpacking|Setting up|Processing)' | tail -n 15
+rc=${PIPESTATUS[0]}
+t1=$(date +%s)
+echo "WORK apt_install: rc=$rc elapsed=$((t1 - t0))s"
+
+t0=$(ms)
+python3 -c 'import sys, threading; out=[]; t=threading.Thread(target=lambda: out.append("py-thread-ok")); t.start(); t.join(); print(out[0], sys.version.split()[0])'
+rc=$?
+t1=$(ms)
+echo "WORK python3: rc=$rc elapsed=$((t1 - t0)) ms"
+
+cat > /tmp/hello_s5.c <<'CEOF'
+#include <stdio.h>
+int main(void) { printf("gcc-run-ok %d\n", 6 * 7); return 0; }
+CEOF
+t0=$(ms)
+gcc -O2 /tmp/hello_s5.c -o /tmp/hello_s5 && /tmp/hello_s5
+rc=$?
+t1=$(ms)
+rm -f /tmp/hello_s5.c /tmp/hello_s5
+echo "WORK gcc_compile_and_run: rc=$rc elapsed=$((t1 - t0)) ms"
+
+t0=$(ms)
+rm -rf /tmp/git_s5
+git clone -q --depth 1 https://github.com/zlacote/test /tmp/git_s5 \
+  && git -C /tmp/git_s5 log --oneline -n 1 \
+  && git -C /tmp/git_s5 status --short | head -n 3
+rc=$?
+t1=$(ms)
+rm -rf /tmp/git_s5
+echo "WORK git_clone: rc=$rc elapsed=$((t1 - t0)) ms"
+
+apt-get clean >/dev/null 2>&1 || true
+BEOF
+chmod 755 "$R/tmp/bench_step5.sh"
+run 'timeout 720 env -i HOME=/root TERM=dumb LANG=C.UTF-8 DEBIAN_FRONTEND=noninteractive PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$RTL" --root "$R" --pid1 --state "$KDIR/state" --keeper "$KSOCK" --hostname ayana-s23 --census 289,290,292,451 /bin/bash /tmp/bench_step5.sh' 60
 kill "$KPID" 2>/dev/null; wait "$KPID" 2>/dev/null || true
 
 if [ "${RUN_LEGACY:-0}" = "1" ]; then
