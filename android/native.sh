@@ -95,6 +95,7 @@ echo "libayanart.so built cleanly: 0 undefined symbols"
   -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
   -o "$OUT/libayanastep2b.so" tests/host/test_step2b_device.c
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
+  -mno-outline-atomics \
   -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
   -o "$OUT/libayanastep2c.so" tests/host/test_step2c_device.c
 
