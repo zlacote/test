@@ -107,6 +107,7 @@ rc=${PIPESTATUS[0]}
 t1=$(date +%s)
 echo "WORK apt_update: rc=$rc elapsed=$((t1 - t0))s"
 
+dpkg --configure -a 2>&1 | tail -n 5 || true
 t0=$(date +%s)
 apt-get install -y --no-install-recommends python3 git ca-certificates gcc libc6-dev 2>&1 \
   | grep -vE '^(Get|Selecting|Preparing|Unpacking|Setting up|Processing)' | tail -n 15

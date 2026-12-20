@@ -186,6 +186,17 @@ long ayana_sig_rt_sigpending(struct ayana_thread *t,
                              uint64_t sigsetsize,
                              long nr_rt_sigpending);
 
+/* Virtual rt_sigsuspend(mask, sigsetsize): strips protected signals before kernel call. */
+long ayana_sig_rt_sigsuspend(struct ayana_thread *t,
+                             const void *user_set,
+                             uint64_t sigsetsize,
+                             long nr_rt_sigsuspend);
+
+/* Sync kernel-inherited SIG_IGN dispositions into virtual sig_table after execve. */
+void ayana_sig_sync_inherited_ign(struct ayana_thread *t,
+                                  struct ayana_sig_table *tbl,
+                                  long nr_rt_sigaction);
+
 /* Virtual sigaltstack(ss, oss) checked against interrupted `user_sp`. */
 long ayana_sig_sigaltstack(struct ayana_thread *t,
                            struct ayana_thread_sig_state *ts,
@@ -221,7 +232,8 @@ void ayana_sig_fill_seccomp_siginfo(struct ayana_siginfo_raw *out,
  * Returns:
  *   1 if frame was built and `kernel_uc` rewritten to enter program handler
  *   0 if signal is ignored (or SIG_DFL is ignore)
- *  -1 if signal should take fatal default action (SIG_DFL fatal or stack EFAULT)
+ *  -1 if signal should take fatal default action (SIG_DFL fatal)
+ *  -2 if stack frame delivery failed (EFAULT / overflow / window overlap -> SIGSEGV)
  */
 int ayana_sig_deliver_aarch64(struct ayana_thread *t,
                               struct ayana_sig_table *tbl,

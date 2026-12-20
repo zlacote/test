@@ -89,7 +89,7 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
   struct ayana_ksigaction old_act;
   sig_lock(tbl);
   old_act = tbl->actions[sig - 1];
-  if (user_act) {
+  if (user_act && !t->is_vfork_child) {
     tbl->actions[sig - 1] = new_act;
   }
   sig_unlock(tbl);
@@ -97,7 +97,7 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
   if (user_oact) {
     long cr = t->ops->copy_to_user(user_oact, &old_act, sizeof(old_act));
     if (cr < 0) {
-      if (user_act) {
+      if (user_act && !t->is_vfork_child) {
         sig_lock(tbl);
         tbl->actions[sig - 1] = old_act;
         sig_unlock(tbl);
@@ -107,7 +107,9 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
   }
 
   if (user_act) {
-    sync_pub_signals(t, tbl, NULL);
+    if (!t->is_vfork_child) {
+      sync_pub_signals(t, tbl, NULL);
+    }
     /* Protected signals stay owned by the runtime in the real kernel (4.4, F3). */
     if (!is_protected_sig(sig) && t->ops && t->ops->gate) {
       struct ayana_ksigaction real_act;
@@ -115,13 +117,19 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
       if (new_act.handler == AYANA_SIG_DFL || new_act.handler == AYANA_SIG_IGN) {
         real_act.handler = new_act.handler;
         real_act.flags = new_act.flags & (AYANA_SA_NOCLDSTOP | AYANA_SA_NOCLDWAIT);
+      } else if (t->is_vfork_child) {
+        /* A vfork child shares VM with parent; do not install a caught handler. */
+        return 0;
       } else {
         /* Install runtime trampoline on our 128 KB sigaltstack without SA_RESTART
-         * so blocking gate syscalls wake with -EINTR and we apply virtual restart. */
+         * so blocking gate syscalls wake with -EINTR and we apply virtual restart.
+         * Mask all non-protected async signals during the trampoline itself so no
+         * second async signal can nest on top of our runtime stack; rt_sigreturn
+         * atomically applies the program's virtual mask (incl. SA_NODEFER). */
         real_act.handler = trampoline_addr;
-        real_act.flags = AYANA_SA_SIGINFO | AYANA_SA_ONSTACK | AYANA_SA_NODEFER |
+        real_act.flags = AYANA_SA_SIGINFO | AYANA_SA_ONSTACK |
                          (new_act.flags & (AYANA_SA_NOCLDSTOP | AYANA_SA_NOCLDWAIT));
-        real_act.mask = 0ULL;
+        real_act.mask = (~AYANA_SIG_PROTECTED_MASK) & (~AYANA_SIG_UNCATCHABLE_MASK);
       }
       long kr = t->ops->gate(nr_rt_sigaction, sig, (long)(uintptr_t)&real_act, 0, 8, 0, 0);
       if (kr < 0) return kr;
@@ -189,6 +197,36 @@ long ayana_sig_rt_sigpending(struct ayana_thread *t,
     pend |= ayana_sig_bit(ts->deferred[idx].sig);
   }
   return t->ops->copy_to_user(user_set, &pend, sizeof(pend));
+}
+
+long ayana_sig_rt_sigsuspend(struct ayana_thread *t,
+                             const void *user_set,
+                             uint64_t sigsetsize,
+                             long nr_rt_sigsuspend) {
+  if (!t || !t->ops || !t->ops->gate || sigsetsize != 8ULL) return -E_INVAL;
+  uint64_t mask = 0ULL;
+  long cr = t->ops->copy_from_user(&mask, user_set, sizeof(mask));
+  if (cr < 0) return cr;
+  mask &= ~(AYANA_SIG_PROTECTED_MASK | AYANA_SIG_UNCATCHABLE_MASK);
+  return t->ops->gate(nr_rt_sigsuspend, (long)(uintptr_t)&mask, 8, 0, 0, 0, 0);
+}
+
+void ayana_sig_sync_inherited_ign(struct ayana_thread *t,
+                                  struct ayana_sig_table *tbl,
+                                  long nr_rt_sigaction) {
+  if (!t || !tbl || !t->ops || !t->ops->gate) return;
+  int changed = 0;
+  for (int s = 1; s <= (int)AYANA_NSIG; s++) {
+    if (s == AYANA_SIGKILL || s == AYANA_SIGSTOP || is_protected_sig(s)) continue;
+    struct ayana_ksigaction cur;
+    ayana_memset(&cur, 0, sizeof(cur));
+    if (t->ops->gate(nr_rt_sigaction, s, 0, (long)(uintptr_t)&cur, 8, 0, 0) == 0 &&
+        cur.handler == AYANA_SIG_IGN) {
+      tbl->actions[s - 1].handler = AYANA_SIG_IGN;
+      changed = 1;
+    }
+  }
+  if (changed) sync_pub_signals(t, tbl, NULL);
 }
 
 static inline int sp_on_virt_altstack(const struct ayana_stack_t *as, uint64_t sp) {
@@ -356,7 +394,7 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
   if (frame_addr >= dst_top ||
       ayana_overlaps_window(frame_addr, AYANA_AARCH64_PROG_FRAME_SIZE,
                             t->window_base, t->window_size)) {
-    return -1; /* stack overflow or overlap with runtime window -> fatal SIGSEGV */
+    return -2; /* stack overflow or overlap with runtime window -> fatal SIGSEGV */
   }
 
   uint64_t info_addr = frame_addr;
@@ -372,10 +410,10 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
     local_si.si_signo = sig;
   }
   if (t->ops->copy_to_user((void *)(uintptr_t)info_addr, &local_si, sizeof(local_si)) < 0) {
-    return -1;
+    return -2;
   }
   if (t->ops->copy_to_user((void *)(uintptr_t)uc_addr, kernel_uc, AYANA_AARCH64_UC_SIZE) < 0) {
-    return -1;
+    return -2;
   }
 
   /* Patch virtual uc_stack and virtual uc_sigmask into the program's frame. */
@@ -383,19 +421,19 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
   if (on_alt) virt_ss.ss_flags |= AYANA_SS_ONSTACK;
   if (t->ops->copy_to_user((void *)(uintptr_t)(uc_addr + AYANA_AARCH64_UC_STACK_OFF),
                            &virt_ss, sizeof(virt_ss)) < 0) {
-    return -1;
+    return -2;
   }
   uint64_t old_virt_mask = ts->virt_mask;
   if (t->ops->copy_to_user((void *)(uintptr_t)(uc_addr + AYANA_AARCH64_UC_SIGMASK_OFF),
                            &old_virt_mask, sizeof(old_virt_mask)) < 0) {
-    return -1;
+    return -2;
   }
 
   /* Write 16-byte trailer for ayana_sig_return_stub right after rt_sigframe. */
   uint64_t trailer[2] = { AYANA_SIGFRAME_MAGIC, (uint64_t)(uintptr_t)slot_ptr };
   if (t->ops->copy_to_user((void *)(uintptr_t)(frame_addr + AYANA_AARCH64_RT_SIGFRAME_SIZE),
                            trailer, sizeof(trailer)) < 0) {
-    return -1;
+    return -2;
   }
 
   /* Update virtual signal mask for handler execution. */

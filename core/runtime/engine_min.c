@@ -94,6 +94,7 @@
 #define NR_TKILL          130
 #define NR_TGKILL         131
 #define NR_SIGALTSTACK    132
+#define NR_RT_SIGSUSPEND  133
 #define NR_RT_SIGACTION   134
 #define NR_RT_SIGPROCMASK 135
 #define NR_RT_SIGPENDING  136
@@ -2201,12 +2202,15 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   if (ctx && t->sig_state) {
     struct ayana_thread_sig_state *ts = (struct ayana_thread_sig_state *)t->sig_state;
     if (nr == NR_RT_SIGACTION) {
-      if (t->is_vfork_child && args[1] != 0) return 0;
       return ayana_sig_rt_sigaction(t, &ctx->sig_table, (int)args[0],
                                     (const void *)(uintptr_t)args[1],
                                     (void *)(uintptr_t)args[2],
                                     (uint64_t)args[3],
                                     ctx->sig_trampoline_addr, NR_RT_SIGACTION);
+    }
+    if (nr == NR_RT_SIGSUSPEND) {
+      return ayana_sig_rt_sigsuspend(t, (const void *)(uintptr_t)args[0],
+                                     (uint64_t)args[1], NR_RT_SIGSUSPEND);
     }
     if (nr == NR_RT_SIGPROCMASK) {
       return ayana_sig_rt_sigprocmask(t, ts, (int)args[0],

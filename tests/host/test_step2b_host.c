@@ -37,6 +37,9 @@ static long g_last_gate_nr = -1;
 static long g_last_gate_a0 = 0;
 static uint64_t g_last_real_mask = 0;
 static uint64_t g_last_real_handler = 0;
+static uint64_t g_last_real_sa_flags = 0;
+static uint64_t g_last_real_sa_mask = 0;
+static uint64_t g_last_suspend_mask = 0;
 static int g_gate_calls = 0;
 static int g_fail_copy_to_user = 0;
 
@@ -48,6 +51,10 @@ static long mock_gate(long nr, long a0, long a1, long a2, long a3, long a4, long
   if (nr == 134 /* rt_sigaction */ && a1 != 0) {
     const struct ayana_ksigaction *ka = (const struct ayana_ksigaction *)(uintptr_t)a1;
     g_last_real_handler = ka->handler;
+    g_last_real_sa_flags = ka->flags;
+    g_last_real_sa_mask = ka->mask;
+  } else if (nr == 133 /* rt_sigsuspend */ && a0 != 0) {
+    g_last_suspend_mask = *(const uint64_t *)(uintptr_t)a0;
   } else if (nr == 135 /* rt_sigprocmask */ && a1 != 0) {
     g_last_real_mask = *(const uint64_t *)(uintptr_t)a1;
   } else if (nr == 136 /* rt_sigpending */ && a0 != 0) {
@@ -294,12 +301,54 @@ static void test_signals(void) {
         (ts.virt_mask & ayana_sig_bit(AYANA_SIGUSR2)) != 0ULL &&
         (new_k_mask & AYANA_SIG_PROTECTED_MASK) == 0ULL);
 
-  /* 6. Unwritable stack (copy_to_user -> -EFAULT) returns -1 (fatal SIGSEGV). */
+  /* 6. Trampoline real_act masks async signals (no SA_NODEFER) to prevent runtime-stack nesting. */
+  uint64_t expect_tramp_mask = (~AYANA_SIG_PROTECTED_MASK) & (~AYANA_SIG_UNCATCHABLE_MASK);
+  check("sigaction: trampoline blocks async signals without SA_NODEFER",
+        (g_last_real_sa_flags & AYANA_SA_NODEFER) == 0ULL &&
+        g_last_real_sa_mask == expect_tramp_mask);
+
+  /* 7. Distinct delivery return codes: -2 for stack fault/window overlap (SIGSEGV),
+   *    0 for SIGCHLD SIG_DFL, -1 for fatal SIGTERM SIG_DFL. */
   g_fail_copy_to_user = 1;
-  check("deliver: stack EFAULT -> fatal (-1)",
-        ayana_sig_deliver_aarch64(&t, &tbl, &ts, fake_slot, AYANA_SIGUSR1, &si,
-                                  kuc, 0x7f00003000ULL, 134) == -1);
+  check("deliver: stack EFAULT -> -2 (SIGSEGV)",
+        ayana_sig_deliver_aarch64(&t, &tbl, &ts, fake_slot, AYANA_SIGUSR1,
+                                  &si, kuc, 0x7f00003000ULL, 134) == -2);
   g_fail_copy_to_user = 0;
+
+  uint64_t win_sp = AYANA_STACK_POOL_ADDR_64 + 0x10000ULL;
+  struct ayana_stack_t saved_alt = ts.virt_altstack;
+  ts.virt_altstack.ss_flags = AYANA_SS_DISABLE;
+  memcpy(kuc + AYANA_AARCH64_UC_SP_OFF, &win_sp, 8);
+  check("deliver: sp in runtime window (no altstack) -> -2 (SIGSEGV, never 145)",
+        ayana_sig_deliver_aarch64(&t, &tbl, &ts, fake_slot, AYANA_SIGUSR1,
+                                  &si, kuc, 0x7f00003000ULL, 134) == -2);
+  memcpy(kuc + AYANA_AARCH64_UC_SP_OFF, &prog_sp, 8);
+  ts.virt_altstack = saved_alt;
+
+  check("deliver: SIGCHLD SIG_DFL -> 0 (ignored)",
+        ayana_sig_deliver_aarch64(&t, &tbl, &ts, fake_slot, AYANA_SIGCHLD,
+                                  &si, kuc, 0x7f00003000ULL, 134) == 0);
+  check("deliver: SIGTERM SIG_DFL -> -1 (fatal)",
+        ayana_sig_deliver_aarch64(&t, &tbl, &ts, fake_slot, AYANA_SIGTERM,
+                                  &si, kuc, 0x7f00003000ULL, 134) == -1);
+
+  /* 8. rt_sigsuspend strips protected signals (SIGSYS|SIGSEGV|SIGBUS). */
+  uint64_t sus_in = ~0ULL;
+  g_last_suspend_mask = ~0ULL;
+  check("sigsuspend: strips protected & uncatchable signals",
+        ayana_sig_rt_sigsuspend(&t, &sus_in, 8, 133) == 0 &&
+        (g_last_suspend_mask & (AYANA_SIG_PROTECTED_MASK | AYANA_SIG_UNCATCHABLE_MASK)) == 0ULL);
+
+  /* 9. vfork child rt_sigaction returns old_act without mutating parent sig_table. */
+  struct ayana_thread vf = t;
+  vf.is_vfork_child = 1u;
+  struct ayana_ksigaction dfl_act = { AYANA_SIG_DFL, 0, 0, 0 };
+  struct ayana_ksigaction got_old;
+  memset(&got_old, 0, sizeof(got_old));
+  check("vfork: rt_sigaction returns parent old_act & leaves parent table intact",
+        ayana_sig_rt_sigaction(&vf, &tbl, AYANA_SIGUSR1, &dfl_act, &got_old, 8, 0x7f00002000ULL, 134) == 0 &&
+        got_old.handler == 0x5500112200ULL &&
+        tbl.actions[AYANA_SIGUSR1 - 1].handler == 0x5500112200ULL);
 }
 
 int main(void) {

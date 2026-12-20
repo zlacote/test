@@ -37,6 +37,8 @@
 #define NR_GETPID         172
 #define NR_GETUID         174
 #define NR_GETTID         178
+#define NR_CLONE          220
+#define NR_WAIT4          260
 #define NR_SECCOMP        277
 
 #define E_PERM   1
@@ -173,6 +175,13 @@ static void alrm_handler(int sig, struct ayana_siginfo_raw *si, void *uc) {
   g_alrm_hits++;
 }
 
+/* --- Test 6b: rapid SIGCHLD storm with caught handler (dash/dpkg pattern) --- */
+static volatile int g_chld_hits = 0;
+static void chld_handler(int sig, struct ayana_siginfo_raw *si, void *uc) {
+  (void)sig; (void)si; (void)uc;
+  g_chld_hits++;
+}
+
 /* --- Test 7: virtual SIGSYS from program's SECCOMP_RET_TRAP --- */
 static volatile int g_sigsys_hits = 0;
 static volatile int32_t g_sigsys_nr = 0;
@@ -295,6 +304,24 @@ void _start(void) {
          r_uid == -E_ACCES && r_lsk == -E_PERM && r_yld == -E_NOENT);
   report("prog_seccomp_trap_virtual_sigsys",
          g_sigsys_hits == 1 && g_sigsys_nr == NR_GETPID && g_sigsys_errno == 0x42);
+
+  /* 8. Rapid SIGCHLD storm (16 fast child exits while parent calls sigprocmask & wait4). */
+  struct ayana_ksigaction sa_chld = { (uint64_t)(uintptr_t)chld_handler, 0, 0, 0 };
+  raw6(NR_RT_SIGACTION, AYANA_SIGCHLD, (long)(uintptr_t)&sa_chld, 0, 8, 0, 0);
+  int chld_ok = 1;
+  uint64_t chld_bit = ayana_sig_bit(AYANA_SIGCHLD);
+  for (int i = 0; i < 16; i++) {
+    raw6(NR_RT_SIGPROCMASK, AYANA_SIG_BLOCK, (long)(uintptr_t)&chld_bit, 0, 8, 0, 0);
+    long cp = raw6(NR_CLONE, 17 /* SIGCHLD */, 0, 0, 0, 0, 0);
+    if (cp == 0) raw6(NR_EXIT_GROUP, 0, 0, 0, 0, 0, 0);
+    raw6(NR_RT_SIGPROCMASK, AYANA_SIG_UNBLOCK, (long)(uintptr_t)&chld_bit, 0, 8, 0, 0);
+    int st = 0;
+    long wr;
+    do { wr = raw6(NR_WAIT4, cp, (long)(uintptr_t)&st, 0, 0, 0, 0); } while (wr == -E_INTR);
+    if (cp <= 0 || wr != cp || st != 0) chld_ok = 0;
+  }
+  raw6(NR_RT_SIGACTION, AYANA_SIGCHLD, (long)(uintptr_t)&dfl, 0, 8, 0, 0);
+  report("sigchld_storm_16x_no_145", chld_ok && g_chld_hits > 0);
 
   puts_fd(g_fail == 0 ? "step2b device result: OK\n" : "step2b device result: FAIL\n");
   raw6(NR_EXIT_GROUP, g_fail ? 1 : 0, 0, 0, 0, 0, 0);
