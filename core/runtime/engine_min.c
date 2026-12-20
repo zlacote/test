@@ -81,6 +81,7 @@
 #define NR_UTIMENSAT      88
 #define NR_CAPGET         90
 #define NR_CAPSET         91
+#define NR_WAITID         95
 #define NR_UNSHARE        97
 #define NR_SET_ROBUST     99
 #define NR_CLOCK_SETTIME  112
@@ -1654,17 +1655,48 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
       }
     }
 
+    int creat_is_ss = 0;
+    int creat_existed = 0;
+    const char *creat_unlink_p = sc->tmp;
+    if ((oflags & (uint64_t)O_CREAT_VAL) != 0ULL &&
+        (need_xattr_mode || ctx->creds.fsuid != 0u || ctx->creds.fsgid != 0u)) {
+      struct ayana_mount_match cm;
+      const char *chk_p = sc->tmp;
+      if (ctx->mount.active_ns &&
+          ayana_mount_resolve_at(&ctx->mount, args[0], sc->tmp, sc, &cm,
+                                 t->ops->gate, &g_mnt_nrs) > 0) {
+        chk_p = sc->real;
+        creat_unlink_p = sc->real;
+        creat_is_ss = (cm.flags & AYANA_MNT_F_SHARED_STORAGE) ? 1 : 0;
+      }
+      if (!creat_is_ss) {
+        uint8_t *st_pre = (uint8_t *)sc->cwd;
+        if (t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)chk_p,
+                         (long)(uintptr_t)st_pre, AT_SYMLINK_NOFOLLOW, 0, 0) == 0) {
+          creat_existed = 1;
+        }
+      }
+    }
+
     long fd = ayana_mount_open(&ctx->mount, args[0], sc->tmp, oflags, (uint64_t)disk_mode,
                                sc, t->ops->gate, &g_mnt_nrs);
     if (fd >= 0 && (oflags & (uint64_t)O_CREAT_VAL) != 0ULL &&
+        !creat_is_ss && !creat_existed &&
         (need_xattr_mode || ctx->creds.fsuid != 0u || ctx->creds.fsgid != 0u)) {
       struct ayana_xattr_meta meta;
-      if (!ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, (int)fd, &meta)) {
-        ayana_memset(&meta, 0, sizeof(meta));
-        if (ctx->creds.fsuid != 0u) { meta.uid = ctx->creds.fsuid; meta.flags |= AYANA_META_F_HAS_UID; }
-        if (ctx->creds.fsgid != 0u) { meta.gid = ctx->creds.fsgid; meta.flags |= AYANA_META_F_HAS_GID; }
-        if (need_xattr_mode) { meta.mode = (uint32_t)omode & 07777u; meta.flags |= AYANA_META_F_HAS_MODE; }
-        if (meta.flags != 0u) ayana_meta_set_fd(t->ops->gate, NR_FSETXATTR, (int)fd, &meta);
+      ayana_memset(&meta, 0, sizeof(meta));
+      if (ctx->creds.fsuid != 0u) { meta.uid = ctx->creds.fsuid; meta.flags |= AYANA_META_F_HAS_UID; }
+      if (ctx->creds.fsgid != 0u) { meta.gid = ctx->creds.fsgid; meta.flags |= AYANA_META_F_HAS_GID; }
+      if (need_xattr_mode) { meta.mode = (uint32_t)omode & 07777u; meta.flags |= AYANA_META_F_HAS_MODE; }
+      if (meta.flags != 0u) {
+        long mr = ayana_meta_set_fd(t->ops->gate, NR_FSETXATTR, (int)fd, &meta);
+        if (mr < 0) {
+          t->ops->gate(NR_CLOSE, fd, 0, 0, 0, 0, 0);
+          t->ops->gate(NR_UNLINKAT, ctx->mount.active_ns ? AT_FDCWD_VAL : args[0],
+                       (long)(uintptr_t)creat_unlink_p, 0, 0, 0, 0);
+          ayana_arena_free(ar, sc, sizeof(*sc));
+          return mr;
+        }
       }
     }
     ayana_arena_free(ar, sc, sizeof(*sc));
@@ -1833,6 +1865,56 @@ long handle_vfd_io(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return -E_INVAL;
 }
 
+
+static __attribute__((noinline))
+void sync_reaped_child(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32_t child_rpid) {
+  ayana_pid_forget_local_child(&ctx->pid_ns, child_rpid);
+  if (ctx->shstate.base && t->keeper_conn &&
+      ((struct ayana_keeper_conn *)t->keeper_conn)->fd >= 0) {
+    struct ayana_sh_proc sp;
+    if (ayana_shstate_find_proc_by_rpid(&ctx->shstate, child_rpid, &sp) &&
+        (sp.flags & AYANA_SHPROC_F_NEEDS_CLEANUP) != 0u &&
+        (sp.flags & AYANA_SHPROC_F_CLEANED) == 0u) {
+      struct ayana_keeper_req req;
+      struct ayana_keeper_rep rep;
+      ayana_memset(&req, 0, sizeof(req));
+      ayana_memset(&rep, 0, sizeof(rep));
+      req.op = AYANA_KOP_WAIT_CLEANUP;
+      req.pid_real = ctx->pid_ns.pid_real;
+      req.pid_virt = ctx->pid_ns.pid_virt;
+      req.arg0 = (uint64_t)child_rpid;
+      struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
+      ayana_keeper_conn_rpc_io((struct ayana_keeper_conn *)t->keeper_conn,
+                               &req, NULL, 0u, &rep, NULL, 0u, NULL, NULL,
+                               t->ops->gate, &mnrs);
+    }
+  }
+}
+
+static __attribute__((noinline))
+long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
+  long id_in = args[1];
+  if (args[0] == 1L /* P_PID */ && id_in > 0) {
+    uint32_t rpid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)id_in);
+    if (rpid != 0u) id_in = (long)rpid;
+  }
+  long r = t->ops->gate(NR_WAITID, args[0], id_in, args[2], args[3], args[4], 0);
+  if (r == 0 && args[2] != 0) {
+    int32_t reaped_pid = 0;
+    uint8_t *infop = (uint8_t *)(uintptr_t)args[2];
+    if (t->ops->copy_from_user(&reaped_pid, infop + 16u, sizeof(reaped_pid)) == 0 && reaped_pid > 0) {
+      sync_reaped_child(t, ctx, (uint32_t)reaped_pid);
+      if (ctx->shstate.base) {
+        int32_t vpid = (int32_t)ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)reaped_pid);
+        if (vpid != reaped_pid) {
+          t->ops->copy_to_user(infop + 16u, &vpid, sizeof(vpid));
+        }
+      }
+    }
+  }
+  return r;
+}
+
 static __attribute__((noinline))
 long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
   long pid_in = args[0];
@@ -1842,26 +1924,8 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
   }
   long r = t->ops->gate(NR_WAIT4, pid_in, args[1], args[2], args[3], 0, 0);
   if (r > 0) {
-    ayana_pid_forget_local_child(&ctx->pid_ns, (uint32_t)r);
-    if (ctx->shstate.base && t->keeper_conn &&
-        ((struct ayana_keeper_conn *)t->keeper_conn)->fd >= 0) {
-      struct ayana_sh_proc sp;
-      if (ayana_shstate_find_proc_by_rpid(&ctx->shstate, (uint32_t)r, &sp) &&
-          (sp.flags & AYANA_SHPROC_F_NEEDS_CLEANUP) != 0u &&
-          (sp.flags & AYANA_SHPROC_F_CLEANED) == 0u) {
-        struct ayana_keeper_req req;
-        struct ayana_keeper_rep rep;
-        ayana_memset(&req, 0, sizeof(req));
-        ayana_memset(&rep, 0, sizeof(rep));
-        req.op = AYANA_KOP_WAIT_CLEANUP;
-        req.pid_real = ctx->pid_ns.pid_real;
-        req.pid_virt = ctx->pid_ns.pid_virt;
-        req.arg0 = (uint64_t)(uint32_t)r;
-        struct ayana_keeper_msg_syscalls mnrs = { NR_SENDMSG, NR_RECVMSG };
-        ayana_keeper_conn_rpc_io((struct ayana_keeper_conn *)t->keeper_conn,
-                                 &req, NULL, 0u, &rep, NULL, 0u, NULL, NULL,
-                                 t->ops->gate, &mnrs);
-      }
+    sync_reaped_child(t, ctx, (uint32_t)r);
+    if (ctx->shstate.base) {
       return (long)ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)r);
     }
   }
@@ -1901,6 +1965,9 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
 
   if (ctx && nr == NR_WAIT4) {
     return handle_wait4(t, ctx, args);
+  }
+  if (ctx && nr == NR_WAITID) {
+    return handle_waitid(t, ctx, args);
   }
 
   /* Continuity across execve / execveat (4.5, B10, B16). */

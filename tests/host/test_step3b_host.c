@@ -294,11 +294,21 @@ static long mock_noxattr_gate(long nr, long a0, long a1, long a2, long a3, long 
   if (nr == 6 /* NR_LSETXATTR */ || nr == 7 /* NR_FSETXATTR */) return -EOPNOTSUPP;
   if (nr == 9 /* NR_LGETXATTR */ || nr == 10 /* NR_FGETXATTR */) return -ENODATA;
   if (nr == 79 /* NR_NEWFSTATAT */) {
+    const char *p = (const char *)(uintptr_t)a1;
+    if (p && strstr(p, "new_creat") != NULL) return -ENOENT;
     uint8_t *st = (uint8_t *)(uintptr_t)a2;
     memset(st, 0, 128);
     uint32_t m = 0100644u;
     memcpy(st + 16, &m, 4);
     memcpy(st + 24, &m, 4);
+    return 0;
+  }
+  if (nr == 95 /* NR_WAITID */) {
+    uint8_t *infop = (uint8_t *)(uintptr_t)a2;
+    if (infop) {
+      int32_t reaped = (int32_t)a1;
+      memcpy(infop + 16, &reaped, sizeof(reaped));
+    }
     return 0;
   }
   if (nr == 53 /* NR_FCHMODAT */) return 0;
@@ -369,6 +379,22 @@ static void test_step3b_anomalies_ab(void) {
   g_xattr_unlink_called = 0;
   check("fixB: mknodat without xattr -> -EOPNOTSUPP + unlinks placeholder",
         ayana_engine_syscall(&tx, 33, a_mkn, 0) == -EOPNOTSUPP && g_xattr_unlink_called == 1);
+
+  const char *fnew = "/tmp/new_creat_noxattr";
+  long a_ocr[6] = { -100, (long)(uintptr_t)fnew, O_WRONLY | O_CREAT, 0440, 0, 0 };
+  g_xattr_unlink_called = 0;
+  check("fixB2: openat(O_CREAT,0440) without xattr -> -EOPNOTSUPP + unlinks",
+        ayana_engine_syscall(&tx, 56, a_ocr, 0) == -EOPNOTSUPP && g_xattr_unlink_called == 1);
+
+  /* Tail 2: waitid forgets local child so subsequent kill returns -ESRCH. */
+  ayana_min_record_child(&tx, 7777u);
+  uint8_t fake_si[128];
+  memset(fake_si, 0, sizeof(fake_si));
+  long a_wid[6] = { 1 /* P_PID */, 7777, (long)(uintptr_t)fake_si, 4 /* WEXITED */, 0, 0 };
+  long a_kil[6] = { 7777, 0, 0, 0, 0, 0 };
+  check("fixA2: waitid succeeds and forgets local child 7777",
+        ayana_engine_syscall(&tx, 95, a_wid, 0) == 0 &&
+        ayana_engine_syscall(&tx, 129, a_kil, 0) == -ESRCH);
 }
 
 int main(void) {

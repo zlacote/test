@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -34,6 +35,18 @@
 #ifndef FUTEX_OWNER_DIED
 #define FUTEX_OWNER_DIED 0x40000000u
 #endif
+#ifndef PR_SET_PTRACER
+#define PR_SET_PTRACER 0x59616d61
+#endif
+
+static int read_yama_ptrace_scope(void) {
+  int fd = open("/proc/sys/kernel/yama/ptrace_scope", O_RDONLY);
+  if (fd < 0) return 0;
+  char b[16] = {0};
+  ssize_t n = read(fd, b, sizeof(b) - 1u);
+  close(fd);
+  return (n > 0) ? atoi(b) : 0;
+}
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -89,6 +102,7 @@ struct shared_robust_box {
 };
 
 int main(void) {
+  alarm(30);
   const char *kbin = "./build/bin/ayana-keeper";
   char tmpdir[] = "/tmp/ayana-step4-XXXXXX";
   check("step4: mkdtemp", mkdtemp(tmpdir) != NULL);
@@ -198,54 +212,74 @@ int main(void) {
   }
   check("pidfd: dead child automatically marked ZOMBIE|CLEANED", cleaned_ok);
 
-  /* 4. PTRACE_SEIZE + PTRACE_EVENT_EXIT robust mutex death cleanup (3.6). */
-  struct shared_robust_box *box = (struct shared_robust_box *)mmap(
-      NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-  check("tracer: shared box mmap", box != MAP_FAILED);
-  memset(box, 0, sizeof(*box));
-
-  int rpipe[2];
-  check("tracer: pipe", pipe(rpipe) == 0);
-  pid_t trc = fork();
-  if (trc == 0) {
-    close(rpipe[0]);
-    box->futex_word = (uint32_t)getpid();
-    box->next_ptr = (uint64_t)(uintptr_t)&box->head_list_next; /* circular list back to head */
-    box->head_list_next = (uint64_t)(uintptr_t)&box->next_ptr;
-    box->head_futex_off = (int64_t)((intptr_t)&box->futex_word - (intptr_t)&box->next_ptr);
-    box->head_pending = 0ULL;
-    char go = '1';
-    ssize_t w = write(rpipe[1], &go, 1);
-    (void)w;
-    close(rpipe[1]);
-    sleep(10);
-    _exit(0);
-  }
-  close(rpipe[1]);
-  char ch_ready = 0;
-  ssize_t rr = read(rpipe[0], &ch_ready, 1);
-  (void)rr;
-  close(rpipe[0]);
-
+  /* 4a. Failed ATTACH_TRACE on dead/nonexistent pid must return error & never hang WAIT_CLEANUP. */
   memset(&req, 0, sizeof(req));
   req.op = AYANA_KOP_ATTACH_TRACE;
-  req.pid_real = (uint32_t)trc;
-  req.pid_virt = (uint32_t)trc;
-  req.arg0 = (uint64_t)(uintptr_t)&box->head_list_next;
-  check("tracer: ATTACH_TRACE rpc ok", ayana_keeper_conn_rpc(&kc, &req, &rep, host_gate, &knrs) == 0);
-  struct timespec nap40 = { 0, 40000000 };
-  nanosleep(&nap40, NULL); /* let tracer thread PTRACE_SEIZE */
-
-  kill(trc, SIGKILL);
+  req.pid_real = 999999u;
+  req.pid_virt = 999999u;
+  check("tracer: ATTACH_TRACE nonexistent pid fails cleanly",
+        ayana_keeper_conn_rpc(&kc, &req, &rep, host_gate, &knrs) < 0);
   memset(&req, 0, sizeof(req));
   req.op = AYANA_KOP_WAIT_CLEANUP;
-  req.arg0 = (uint64_t)(uint32_t)trc;
-  check("tracer: WAIT_CLEANUP rpc ok", ayana_keeper_conn_rpc(&kc, &req, &rep, host_gate, &knrs) == 0);
-  waitpid(trc, NULL, 0);
-  check("tracer: FUTEX_OWNER_DIED set on shared futex after SIGKILL",
-        (box->futex_word & FUTEX_OWNER_DIED) != 0u &&
-        (box->futex_word & 0x3fffffffu) == 0u);
-  munmap(box, 4096);
+  req.arg0 = 999999u;
+  check("tracer: WAIT_CLEANUP after failed attach returns immediately",
+        ayana_keeper_conn_rpc(&kc, &req, &rep, host_gate, &knrs) == 0);
+
+  /* 4b. PTRACE_SEIZE + PTRACE_EVENT_EXIT robust mutex death cleanup (3.6). */
+  struct timespec nap40 = { 0, 40000000 };
+  int yama_scope = read_yama_ptrace_scope();
+  if (yama_scope >= 2 && geteuid() != 0) {
+    printf("  step4_host: SKIP robust-mutex ptrace check (yama ptrace_scope=%d, non-root)\n", yama_scope);
+  } else {
+    struct shared_robust_box *box = (struct shared_robust_box *)mmap(
+        NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    check("tracer: shared box mmap", box != MAP_FAILED);
+    memset(box, 0, sizeof(*box));
+
+    int rpipe[2];
+    check("tracer: pipe", pipe(rpipe) == 0);
+    pid_t trc = fork();
+    if (trc == 0) {
+      close(rpipe[0]);
+      /* Permit sibling keeper k2 to attach under Linux Yama ptrace_scope=1 (CI runners). */
+      (void)prctl(PR_SET_PTRACER, (unsigned long)k2, 0, 0, 0);
+      box->futex_word = (uint32_t)getpid();
+      box->next_ptr = (uint64_t)(uintptr_t)&box->head_list_next;
+      box->head_list_next = (uint64_t)(uintptr_t)&box->next_ptr;
+      box->head_futex_off = (int64_t)((intptr_t)&box->futex_word - (intptr_t)&box->next_ptr);
+      box->head_pending = 0ULL;
+      char go = '1';
+      ssize_t w = write(rpipe[1], &go, 1);
+      (void)w;
+      close(rpipe[1]);
+      sleep(10);
+      _exit(0);
+    }
+    close(rpipe[1]);
+    char ch_ready = 0;
+    ssize_t rr = read(rpipe[0], &ch_ready, 1);
+    (void)rr;
+    close(rpipe[0]);
+
+    memset(&req, 0, sizeof(req));
+    req.op = AYANA_KOP_ATTACH_TRACE;
+    req.pid_real = (uint32_t)trc;
+    req.pid_virt = (uint32_t)trc;
+    req.arg0 = (uint64_t)(uintptr_t)&box->head_list_next;
+    check("tracer: ATTACH_TRACE rpc ok (synchronous PTRACE_SEIZE)",
+          ayana_keeper_conn_rpc(&kc, &req, &rep, host_gate, &knrs) == 0);
+
+    kill(trc, SIGKILL);
+    memset(&req, 0, sizeof(req));
+    req.op = AYANA_KOP_WAIT_CLEANUP;
+    req.arg0 = (uint64_t)(uint32_t)trc;
+    check("tracer: WAIT_CLEANUP rpc ok", ayana_keeper_conn_rpc(&kc, &req, &rep, host_gate, &knrs) == 0);
+    waitpid(trc, NULL, 0);
+    check("tracer: FUTEX_OWNER_DIED set on shared futex after SIGKILL",
+          (box->futex_word & FUTEX_OWNER_DIED) != 0u &&
+          (box->futex_word & 0x3fffffffu) == 0u);
+    munmap(box, 4096);
+  }
 
   /* 5. Generated /proc virtual descriptors (4.9): VFD_OPEN, cookie lookup, read, lseek, dup, EPOLLHUP. */
   long vfd = ayana_vfd_open(&kc, (uint32_t)getpid(), 1u, "/proc/uptime", O_RDONLY, host_gate, &vnrs);

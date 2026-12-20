@@ -5,6 +5,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
@@ -165,6 +166,7 @@ struct keeper_ctx {
   struct timespec start_ts;
 
   int      tcmd_pipe[2];
+  int      tack_pipe[2];
   int      tdone_pipe[2];
   pthread_t tracer_th;
   int      tracer_started;
@@ -264,14 +266,18 @@ static void *tracer_thread_main(void *arg) {
       if (cmd.kind == TCMD_QUIT) {
         running = 0;
         break;
-      } else if (cmd.kind == TCMD_ATTACH && cmd.pid_real > 0u) {
-        int slot = -1;
-        for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
-          if (table[i].active && table[i].pid_real == cmd.pid_real) { slot = (int)i; break; }
-          if (!table[i].active && slot < 0) slot = (int)i;
-        }
-        if (slot >= 0) {
-          if (!table[slot].active) {
+      } else if (cmd.kind == TCMD_ATTACH) {
+        int32_t ack = -EINVAL;
+        if (cmd.pid_real > 0u) {
+          int slot = -1;
+          for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
+            if (table[i].active && table[i].pid_real == cmd.pid_real) { slot = (int)i; break; }
+            if (!table[i].active && slot < 0) slot = (int)i;
+          }
+          if (slot < 0) {
+            ack = -ENOMEM;
+          } else if (!table[slot].active) {
+            errno = 0;
             long pr = raw_ptrace(PTRACE_SEIZE, (pid_t)cmd.pid_real, NULL,
                                  (void *)(uintptr_t)(PTRACE_O_TRACEEXIT | PTRACE_O_TRACEFORK |
                                                      PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE));
@@ -280,11 +286,17 @@ static void *tracer_thread_main(void *arg) {
               table[slot].pid_real = cmd.pid_real;
               table[slot].robust_head = cmd.robust_head;
               table[slot].trace_reasons = 1u;
+              ack = 0;
+            } else {
+              ack = (errno != 0) ? -errno : -EPERM;
             }
-          } else if (cmd.robust_head != 0ULL) {
-            table[slot].robust_head = cmd.robust_head;
+          } else {
+            if (cmd.robust_head != 0ULL) table[slot].robust_head = cmd.robust_head;
+            ack = 0;
           }
         }
+        ssize_t aw = write(k->tack_pipe[1], &ack, sizeof(ack));
+        (void)aw;
       } else if (cmd.kind == TCMD_DETACH && cmd.pid_real > 0u) {
         for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
           if (table[i].active && table[i].pid_real == cmd.pid_real) {
@@ -336,9 +348,9 @@ static void *tracer_thread_main(void *arg) {
       }
     }
 
-    if (!any_event) {
-      struct timespec nap = { 0, 5000000 }; /* 5 ms */
-      nanosleep(&nap, NULL);
+    if (!any_event && running) {
+      struct pollfd pfd = { cmd_fd, POLLIN, 0 };
+      poll(&pfd, 1, 5);
     }
   }
 
@@ -646,6 +658,11 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
 
   ssize_t nr = recvmsg(cfd, &msg, 0);
   if (nr <= 0) {
+    for (uint32_t i = 0; i < AYANA_KEEPER_MAX_WAITERS; i++) {
+      if (k->waiters[i].in_use && k->waiters[i].client_fd == cfd) {
+        k->waiters[i].in_use = 0;
+      }
+    }
     epoll_ctl(k->ep_fd, EPOLL_CTL_DEL, cfd, NULL);
     close(cfd);
     return;
@@ -722,15 +739,35 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
     }
 
     case AYANA_KOP_ATTACH_TRACE: {
-      int s = register_or_update_proc(k, req.pid_real, req.pid_virt, 0u, 0u, 0u);
-      if (s < 0) {
-        rep.status = s;
+      if (!k->tracer_started) {
+        rep.status = -EAGAIN;
       } else {
-        k->procs[s].flags |= AYANA_SHPROC_F_TRACED | AYANA_SHPROC_F_NEEDS_CLEANUP;
-        publish_procs_table(k);
-        struct trace_cmd cmd = { TCMD_ATTACH, req.pid_real, req.arg0 };
-        ssize_t w = write(k->tcmd_pipe[1], &cmd, sizeof(cmd));
-        (void)w;
+        int s = register_or_update_proc(k, req.pid_real, req.pid_virt, 0u, 0u, 0u);
+        if (s < 0) {
+          rep.status = s;
+        } else {
+          struct trace_cmd cmd = { TCMD_ATTACH, req.pid_real, req.arg0 };
+          int32_t ack = -EIO;
+          if (write(k->tcmd_pipe[1], &cmd, sizeof(cmd)) == (ssize_t)sizeof(cmd)) {
+            struct pollfd apf = { k->tack_pipe[0], POLLIN, 0 };
+            if (poll(&apf, 1, 2000) > 0 && read(k->tack_pipe[0], &ack, sizeof(ack)) == (ssize_t)sizeof(ack)) {
+              /* ack received from tracer thread */
+            }
+          }
+          if (ack == 0) {
+            k->procs[s].flags |= AYANA_SHPROC_F_TRACED | AYANA_SHPROC_F_NEEDS_CLEANUP;
+            publish_procs_table(k);
+            rep.status = 0;
+          } else {
+            k->procs[s].flags &= ~(AYANA_SHPROC_F_TRACED | AYANA_SHPROC_F_NEEDS_CLEANUP);
+            if (k->procs[s].pidfd < 0) {
+              mark_proc_dead_and_cleaned(k, req.pid_real, 0);
+            } else {
+              publish_procs_table(k);
+            }
+            rep.status = ack;
+          }
+        }
       }
       rep.shstate_seq = hdr->global_seq;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -975,7 +1012,8 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   struct keeper_ctx k;
   memset(&k, 0, sizeof(k));
   k.lock_fd = k.state_fd = k.listen_fd = k.ep_fd = -1;
-  k.tcmd_pipe[0] = k.tcmd_pipe[1] = k.tdone_pipe[0] = k.tdone_pipe[1] = -1;
+  k.tcmd_pipe[0] = k.tcmd_pipe[1] = k.tack_pipe[0] = k.tack_pipe[1] = -1;
+  k.tdone_pipe[0] = k.tdone_pipe[1] = -1;
   clock_gettime(CLOCK_MONOTONIC, &k.start_ts);
 
   k.lock_fd = open(cfg->lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -1005,7 +1043,8 @@ int ayana_keeper_run(const struct ayana_keeper_cfg *cfg) {
   k.listen_fd = bind_keeper_socket(cfg->sock_path);
   if (k.listen_fd < 0) { rc = k.listen_fd; goto out; }
 
-  if (pipe2(k.tcmd_pipe, O_CLOEXEC) != 0 || pipe2(k.tdone_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+  if (pipe2(k.tcmd_pipe, O_CLOEXEC) != 0 || pipe2(k.tack_pipe, O_CLOEXEC) != 0 ||
+      pipe2(k.tdone_pipe, O_CLOEXEC | O_NONBLOCK) != 0) {
     rc = -errno;
     goto out;
   }
@@ -1075,6 +1114,8 @@ out:
   }
   if (k.tcmd_pipe[0] >= 0) close(k.tcmd_pipe[0]);
   if (k.tcmd_pipe[1] >= 0) close(k.tcmd_pipe[1]);
+  if (k.tack_pipe[0] >= 0) close(k.tack_pipe[0]);
+  if (k.tack_pipe[1] >= 0) close(k.tack_pipe[1]);
   if (k.tdone_pipe[0] >= 0) close(k.tdone_pipe[0]);
   if (k.tdone_pipe[1] >= 0) close(k.tdone_pipe[1]);
   if (k.listen_fd >= 0) close(k.listen_fd);
