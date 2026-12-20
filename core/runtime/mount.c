@@ -21,6 +21,11 @@
 #define O_RDWR_V       2ULL
 #define O_CREAT_V      0100ULL
 #define O_TRUNC_V      01000ULL
+#define O_DIRECTORY_V  040000ULL
+#define O_NOFOLLOW_V   0400000ULL
+#define O_CLOEXEC_V    02000000ULL
+#define O_PATH_V       010000000ULL
+#define O_TMPFILE_V    020040000ULL
 
 static inline void mnt_lock(struct ayana_mount_table *mt) {
   while (__atomic_exchange_n(&mt->lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
@@ -377,6 +382,18 @@ long ayana_mount_unmap_real(const struct ayana_mount_table *mt,
   return res;
 }
 
+static void fmt_proc_self_fd(long fd, char out[32]) {
+  ayana_memcpy(out, "/proc/self/fd/", 14u);
+  char d[16];
+  int dt = 0;
+  uint64_t uv = (uint64_t)fd;
+  do { d[dt++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv > 0u && dt < 15);
+  int p = 14;
+  while (dt > 0) out[p++] = d[--dt];
+  out[p] = '\0';
+}
+
+/* Uses sc->real as scratch so raw_path (commonly aliasing sc->tmp) is never clobbered. */
 static long query_dirfd_virtual(const struct ayana_mount_table *mt,
                                 long dirfd,
                                 struct ayana_mount_scratch *sc,
@@ -384,25 +401,18 @@ static long query_dirfd_virtual(const struct ayana_mount_table *mt,
                                 const struct ayana_mount_syscalls *nrs) {
   long n = 0;
   if (dirfd == AT_FDCWD_V) {
-    n = gate(nrs->nr_getcwd, (long)(uintptr_t)sc->tmp, (long)sizeof(sc->tmp), 0, 0, 0, 0);
+    n = gate(nrs->nr_getcwd, (long)(uintptr_t)sc->real, (long)sizeof(sc->real), 0, 0, 0, 0);
     if (n <= 1) return -E_NOENT;
     n--;
   } else {
     char fdp[32];
-    ayana_memcpy(fdp, "/proc/self/fd/", 14u);
-    char d[16];
-    int dt = 0;
-    uint64_t uv = (uint64_t)dirfd;
-    do { d[dt++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv > 0u && dt < 15);
-    int p = 14;
-    while (dt > 0) fdp[p++] = d[--dt];
-    fdp[p] = '\0';
+    fmt_proc_self_fd(dirfd, fdp);
     n = gate(nrs->nr_readlinkat, AT_FDCWD_V, (long)(uintptr_t)fdp,
-             (long)(uintptr_t)sc->tmp, (long)(sizeof(sc->tmp) - 1u), 0, 0);
+             (long)(uintptr_t)sc->real, (long)(sizeof(sc->real) - 1u), 0, 0);
     if (n <= 0) return n < 0 ? n : -E_NOENT;
-    sc->tmp[n] = '\0';
+    sc->real[n] = '\0';
   }
-  return ayana_mount_unmap_real(mt, sc->tmp, (uint32_t)n, sc->cwd, sizeof(sc->cwd));
+  return ayana_mount_unmap_real(mt, sc->real, (uint32_t)n, sc->cwd, sizeof(sc->cwd));
 }
 
 int ayana_mount_resolve_at(const struct ayana_mount_table *mt,
@@ -424,6 +434,87 @@ int ayana_mount_resolve_at(const struct ayana_mount_table *mt,
   long nr = ayana_mount_normalize(raw_path, cwd, mt->chroot_prefix, sc->virt, sizeof(sc->virt));
   if (nr < 0) return (int)nr;
   return ayana_mount_resolve_abs(mt, sc->virt, sc->real, sizeof(sc->real), out_match);
+}
+
+static long open_opath_in_root(int32_t root_fd, const char *rel,
+                               uint64_t extra_flags, char *out_buf, size_t out_cap,
+                               ayana_gate_fn gate,
+                               const struct ayana_mount_syscalls *nrs) {
+  struct ayana_open_how how;
+  how.flags = O_PATH_V | O_CLOEXEC_V | extra_flags;
+  how.mode = 0ULL;
+  how.resolve = AYANA_RESOLVE_IN_ROOT;
+  long ofd = gate(nrs->nr_openat2, (long)root_fd, (long)(uintptr_t)rel,
+                  (long)(uintptr_t)&how, (long)sizeof(how), 0, 0);
+  if (ofd < 0) return ofd;
+  char fdp[32];
+  fmt_proc_self_fd(ofd, fdp);
+  long rn = gate(nrs->nr_readlinkat, AT_FDCWD_V, (long)(uintptr_t)fdp,
+                 (long)(uintptr_t)out_buf, (long)(out_cap - 1u), 0, 0);
+  gate(nrs->nr_close, ofd, 0, 0, 0, 0, 0);
+  if (rn <= 0) return -E_NOENT;
+  out_buf[rn] = '\0';
+  return rn;
+}
+
+int ayana_mount_refine_real(const struct ayana_mount_table *mt,
+                            const struct ayana_mount_match *m,
+                            int nofollow,
+                            struct ayana_mount_scratch *sc,
+                            ayana_gate_fn gate,
+                            const struct ayana_mount_syscalls *nrs) {
+  if (!mt || !mt->active_ns || !m || !sc || !gate || !nrs) return 0;
+  if (m->kind != AYANA_MNT_DIR || !m->is_root || m->dir_fd < 0 ||
+      mt->has_runtime_mounts || nrs->nr_openat2 <= 0) {
+    return 0;
+  }
+  const char *rel = sc->virt;
+  while (*rel == '/') rel++;
+  if (*rel == '\0') return 0; /* root itself already points to root_real */
+
+  /* 1. Follow mode: try resolving the full path strictly inside root_fd. */
+  if (!nofollow) {
+    long rn = open_opath_in_root(m->dir_fd, rel, 0ULL, sc->cwd, sizeof(sc->cwd), gate, nrs);
+    if (rn > 0) {
+      ayana_memcpy(sc->real, sc->cwd, (size_t)rn + 1u);
+      return 1;
+    }
+  }
+
+  /* 2. Nofollow mode (or non-existent leaf for create/mkdir/mknod/symlink/rename):
+   * resolve the parent directory strictly inside root_fd and re-attach leaf name. */
+  size_t rlen = ayana_strlen(rel);
+  while (rlen > 0u && rel[rlen - 1u] == '/') rlen--;
+  if (rlen == 0u) return 0;
+
+  size_t slash = rlen;
+  while (slash > 0u && rel[slash - 1u] != '/') slash--;
+  if (slash == 0u) return 0; /* direct child of root: parent is already root_fd */
+
+  size_t plen = slash - 1u;
+  size_t blen = rlen - slash;
+  if (plen == 0u || blen == 0u || plen >= sizeof(sc->cwd)) return 0;
+
+  /* Copy parent relative path into sc->cwd temporarily? Wait: open_opath writes to out_buf,
+   * so place parent relative path into sc->real tail or copy into sc->cwd and read into sc->real! */
+  ayana_memcpy(sc->cwd, rel, plen);
+  sc->cwd[plen] = '\0';
+
+  long prn = open_opath_in_root(m->dir_fd, sc->cwd, O_DIRECTORY_V,
+                                sc->real, sizeof(sc->real), gate, nrs);
+  if (prn <= 0) {
+    /* Restore sc->real via normal prefix join on failure. */
+    ayana_mount_resolve_abs(mt, sc->virt, sc->real, sizeof(sc->real), NULL);
+    return 0;
+  }
+  if ((size_t)prn + 1u + blen + 1u > sizeof(sc->real)) {
+    ayana_mount_resolve_abs(mt, sc->virt, sc->real, sizeof(sc->real), NULL);
+    return 0;
+  }
+  if (sc->real[prn - 1] != '/') sc->real[prn++] = '/';
+  ayana_memcpy(sc->real + prn, rel + slash, blen);
+  sc->real[prn + (long)blen] = '\0';
+  return 1;
 }
 
 long ayana_mount_open(const struct ayana_mount_table *mt,
@@ -457,7 +548,7 @@ long ayana_mount_open(const struct ayana_mount_table *mt,
     if (*rel == '\0') rel = ".";
     struct ayana_open_how how;
     how.flags = flags;
-    how.mode = (flags & O_CREAT_V) ? mode : 0ULL;
+    how.mode = ((flags & O_CREAT_V) || (flags & O_TMPFILE_V) == O_TMPFILE_V) ? (mode & 07777ULL) : 0ULL;
     how.resolve = AYANA_RESOLVE_IN_ROOT;
     long fd = gate(nrs->nr_openat2, (long)m.dir_fd, (long)(uintptr_t)rel,
                    (long)(uintptr_t)&how, (long)sizeof(how), 0, 0);

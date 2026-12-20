@@ -56,13 +56,16 @@
 #define NR_DUP3           24
 #define NR_FCNTL          25
 #define NR_MKNODAT        33
+#define NR_MKDIRAT        34
 #define NR_UNLINKAT       35
 #define NR_SYMLINKAT      36
 #define NR_LINKAT         37
 #define NR_RENAMEAT       38
 #define NR_UMOUNT2        39
 #define NR_MOUNT          40
+#define NR_TRUNCATE       45
 #define NR_FACCESSAT      48
+#define NR_CHDIR          49
 #define NR_CHROOT         51
 #define NR_FCHMOD         52
 #define NR_FCHMODAT       53
@@ -151,10 +154,12 @@
 #define E_NOENT     2
 #define E_NOEXEC    8
 #define E_BADF      9
+#define E_CHILD     10
 #define E_NOMEM     12
 #define E_ACCES     13
 #define E_FAULT     14
 #define E_BUSY      16
+#define E_ISDIR     21
 #define E_INVAL     22
 #define E_MFILE     24
 #define E_ROFS      30
@@ -165,6 +170,7 @@
 
 #define AT_FDCWD_VAL        -100L
 #define AT_SYMLINK_NOFOLLOW 0x100L
+#define AT_REMOVEDIR_VAL    0x200L
 #define AT_SYMLINK_FOLLOW   0x400L
 #define AT_EMPTY_PATH_BIT   0x1000L
 #define O_RDONLY_VAL        0L
@@ -751,8 +757,9 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
   *handled = 1;
   switch (nr) {
     case NR_GETPID:
-      return (long)ctx->pid_ns.pid_virt;
+      return (long)(t->is_vfork_child ? t->pid_virt : ctx->pid_ns.pid_virt);
     case NR_GETPPID:
+      if (t->is_vfork_child) return (long)ctx->pid_ns.pid_virt;
       if (ctx->pid_ns.ppid_virt != 0u) return (long)ctx->pid_ns.ppid_virt;
       if (ctx->pid_ns.is_init) return 0;
       return t->ops->gate(NR_GETPPID, 0, 0, 0, 0, 0, 0);
@@ -810,7 +817,7 @@ struct ayana_exec_scratch {
   char interp[256];
   char arg[256];
   char hdr[256];
-  char *argv_vec[128];
+  char *argv_vec[512];
   struct ayana_mount_scratch msc;
   struct ayana_creds next_creds;
   struct ayana_state_token tok;
@@ -927,7 +934,7 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     if (depth > 4) { err = -E_LOOP; goto fail_close; }
     long hn = t->ops->gate(NR_PREAD64, target_fd, (long)(uintptr_t)sc->hdr,
                            (long)(sizeof(sc->hdr) - 1u), 0, 0, 0);
-    if (hn == -21 /* -EISDIR */) { err = -E_ACCES; goto fail_close; }
+    if (hn == -E_ISDIR) { err = -E_ACCES; goto fail_close; }
     if (hn < 2) { err = -E_NOEXEC; goto fail_close; }
     sc->hdr[hn] = '\0';
 
@@ -954,7 +961,7 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
       if (sc->arg[0] != '\0') sc->argv_vec[out_i++] = sc->arg;
       sc->argv_vec[out_i++] = sc->path;
       if (user_argv != 0) {
-        for (uint32_t k = 1u; out_i < 126u; k++) {
+        for (uint32_t k = 1u; out_i < 510u; k++) {
           char *ap = NULL;
           long cr = t->ops->copy_from_user(&ap, (const char *const *)(uintptr_t)user_argv + k, sizeof(ap));
           if (cr < 0) { err = cr; goto fail_close; }
@@ -1033,8 +1040,8 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   sc->tok.cap_prm = sc->next_creds.cap_prm;
   sc->tok.cap_inh = sc->next_creds.cap_inh;
 
-  sc->tok.pid_virt = ctx->pid_ns.pid_virt;
-  sc->tok.ppid_virt = ctx->pid_ns.ppid_virt;
+  sc->tok.pid_virt = t->is_vfork_child ? t->pid_virt : ctx->pid_ns.pid_virt;
+  sc->tok.ppid_virt = t->is_vfork_child ? ctx->pid_ns.pid_virt : ctx->pid_ns.ppid_virt;
   sc->tok.pgid_virt = ctx->pid_ns.pgid_virt;
   sc->tok.sid_virt = ctx->pid_ns.sid_virt;
 
@@ -1159,6 +1166,7 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     struct ayana_mount_match m;
     int rc = ayana_mount_resolve_at(&ctx->mount, dirfd, sc->tmp, sc, &m, t->ops->gate, &g_mnt_nrs);
     if (rc < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return rc; }
+    ayana_mount_refine_real(&ctx->mount, &m, 1, sc, t->ops->gate, &g_mnt_nrs);
     dirfd = AT_FDCWD_VAL;
     rpath = sc->real;
   }
@@ -1379,7 +1387,9 @@ long handle_fd_meta(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     if (sr < 0) return sr;
     uint32_t cur_mode = 0u;
     ayana_memcpy(&cur_mode, st + STAT_MODE_OFF, 4u);
-    int is_dir = ((cur_mode & 0170000u) == 0040000u) ? 1 : 0;
+    uint32_t ftype = cur_mode & 0170000u;
+    int is_dir = (ftype == 0040000u) ? 1 : 0;
+    int can_xattr = (ftype == 0100000u || ftype == 0040000u) ? 1 : 0;
 
     struct ayana_xattr_meta meta;
     int has_m = ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, fd, &meta);
@@ -1393,7 +1403,7 @@ long handle_fd_meta(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     int need_x = ayana_disk_mode_for_virt(virt_mode, is_dir, &disk_mode);
     long r = t->ops->gate(NR_FCHMOD, fd, (long)disk_mode, 0, 0, 0, 0);
     if (r < 0) return r;
-    if (need_x || has_m) {
+    if (can_xattr && (need_x || has_m)) {
       if (!has_m) ayana_memset(&meta, 0, sizeof(meta));
       meta.flags |= AYANA_META_F_HAS_MODE;
       meta.mode = virt_mode;
@@ -1407,12 +1417,16 @@ long handle_fd_meta(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     uint8_t st[160];
     long sr = t->ops->gate(NR_FSTAT, fd, (long)(uintptr_t)st, 0, 0, 0, 0);
     if (sr < 0) return sr;
+    uint32_t cur_mode = 0u;
+    ayana_memcpy(&cur_mode, st + STAT_MODE_OFF, 4u);
+    uint32_t ftype = cur_mode & 0170000u;
     uint32_t new_uid = (uint32_t)args[1];
     uint32_t new_gid = (uint32_t)args[2];
     if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_CHOWN)) {
       if (new_uid != 0xffffffffu && new_uid != ctx->creds.euid) return -E_PERM;
       if (new_gid != 0xffffffffu && !ayana_creds_in_group(&ctx->creds, new_gid)) return -E_PERM;
     }
+    if (ftype != 0100000u && ftype != 0040000u) return 0; /* Linux forbids user.* xattr on pipes/devs/socks */
     struct ayana_xattr_meta meta;
     if (!ayana_meta_get_fd(t->ops->gate, NR_FGETXATTR, fd, &meta)) {
       ayana_memset(&meta, 0, sizeof(meta));
@@ -1442,7 +1456,9 @@ long handle_path_meta_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
 
     uint32_t cur_mode = 0u;
     ayana_memcpy(&cur_mode, st + STAT_MODE_OFF, 4u);
-    int is_dir = ((cur_mode & 0170000u) == 0040000u) ? 1 : 0;
+    uint32_t ftype = cur_mode & 0170000u;
+    int is_dir = (ftype == 0040000u) ? 1 : 0;
+    int can_xattr = (ftype == 0100000u || ftype == 0040000u) ? 1 : 0;
 
     struct ayana_xattr_meta meta;
     int has_m = ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta);
@@ -1457,7 +1473,7 @@ long handle_path_meta_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     long r = t->ops->gate(NR_FCHMODAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
                           (long)disk_mode, 0, 0, 0);
     if (r < 0) return r;
-    if (need_x || has_m) {
+    if (can_xattr && (need_x || has_m)) {
       if (!has_m) ayana_memset(&meta, 0, sizeof(meta));
       meta.flags |= AYANA_META_F_HAS_MODE;
       meta.mode = virt_mode;
@@ -1475,12 +1491,19 @@ long handle_path_meta_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     if (sr < 0) return sr; /* returns -ENOENT even on /sdcard when file does not exist! */
     if (is_shared_storage) return 0;
 
+    uint32_t cur_mode = 0u;
+    ayana_memcpy(&cur_mode, st + STAT_MODE_OFF, 4u);
+    uint32_t ftype = cur_mode & 0170000u;
+
     uint32_t new_uid = (uint32_t)args[2];
     uint32_t new_gid = (uint32_t)args[3];
     if (!ayana_creds_has_cap(&ctx->creds, AYANA_CAP_CHOWN)) {
       if (new_uid != 0xffffffffu && new_uid != ctx->creds.euid) return -E_PERM;
       if (new_gid != 0xffffffffu && !ayana_creds_in_group(&ctx->creds, new_gid)) return -E_PERM;
     }
+    /* Linux VFS forbids user.* xattrs on symlinks, FIFOs, sockets, and real devices. */
+    if (ftype != 0100000u && ftype != 0040000u) return 0;
+
     struct ayana_xattr_meta meta;
     if (!ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta)) {
       ayana_memset(&meta, 0, sizeof(meta));
@@ -1489,6 +1512,30 @@ long handle_path_meta_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     if (new_gid != 0xffffffffu) { meta.gid = new_gid; meta.flags |= AYANA_META_F_HAS_GID; }
     long mr = ayana_meta_set_path(t->ops->gate, NR_LSETXATTR, real_p, &meta);
     if (mr < 0) return mr;
+    return 0;
+  }
+
+  if (nr == NR_MKDIRAT) {
+    uint32_t virt_mode = (uint32_t)args[2] & 07777u;
+    uint32_t disk_mode = 0u;
+    int need_x = ayana_disk_mode_for_virt(virt_mode, 1, &disk_mode);
+    long r = t->ops->gate(NR_MKDIRAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
+                          (long)disk_mode, 0, 0, 0);
+    if (r < 0) return r;
+    if (!is_shared_storage && (need_x || ctx->creds.fsuid != 0u || ctx->creds.fsgid != 0u)) {
+      struct ayana_xattr_meta meta;
+      ayana_memset(&meta, 0, sizeof(meta));
+      if (ctx->creds.fsuid != 0u) { meta.uid = ctx->creds.fsuid; meta.flags |= AYANA_META_F_HAS_UID; }
+      if (ctx->creds.fsgid != 0u) { meta.gid = ctx->creds.fsgid; meta.flags |= AYANA_META_F_HAS_GID; }
+      if (need_x) { meta.mode = virt_mode; meta.flags |= AYANA_META_F_HAS_MODE; }
+      if (meta.flags != 0u) {
+        long mr = ayana_meta_set_path(t->ops->gate, NR_LSETXATTR, real_p, &meta);
+        if (mr < 0) {
+          t->ops->gate(NR_UNLINKAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p, AT_REMOVEDIR_VAL, 0, 0, 0);
+          return mr;
+        }
+      }
+    }
     return 0;
   }
 
@@ -1712,6 +1759,7 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
             struct ayana_mount_match um;
             if (ayana_mount_resolve_at(&ctx->mount, args[0], sc->tmp, sc, &um,
                                        t->ops->gate, &g_mnt_nrs) > 0) {
+              ayana_mount_refine_real(&ctx->mount, &um, 1, sc, t->ops->gate, &g_mnt_nrs);
               t->ops->gate(NR_UNLINKAT, AT_FDCWD_VAL, (long)(uintptr_t)sc->real, 0, 0, 0, 0);
             }
           }
@@ -1732,6 +1780,20 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   if (nr == NR_UTIMENSAT && args[1] == 0) {
     ayana_arena_free(ar, sc, sizeof(*sc));
     return t->ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]);
+  }
+  if ((nr == NR_FCHOWNAT && (args[4] & AT_EMPTY_PATH_BIT) != 0) ||
+      (nr == NR_FCHMODAT2 && (args[3] & AT_EMPTY_PATH_BIT) != 0)) {
+    long pr = t->ops->copy_str_from_user(sc->tmp, (const char *)(uintptr_t)args[1], sizeof(sc->tmp));
+    if (pr < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return pr; }
+    if (sc->tmp[0] == '\0') {
+      ayana_arena_free(ar, sc, sizeof(*sc));
+      if (nr == NR_FCHOWNAT) {
+        long fargs[6] = { args[0], args[2], args[3], 0, 0, 0 };
+        return handle_fd_meta(t, ctx, NR_FCHOWN, fargs);
+      }
+      long fargs[6] = { args[0], args[2], 0, 0, 0, 0 };
+      return handle_fd_meta(t, ctx, NR_FCHMOD, fargs);
+    }
   }
   if ((nr == NR_NEWFSTATAT && (args[3] & AT_EMPTY_PATH_BIT) != 0) ||
       (nr == NR_STATX && (args[2] & AT_EMPTY_PATH_BIT) != 0)) {
@@ -1816,6 +1878,21 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
         return -E_ROFS;
       }
 
+      int nf = 1;
+      if (nr == NR_NEWFSTATAT || nr == NR_STATX || nr == NR_FACCESSAT ||
+          nr == NR_FACCESSAT2 || nr == NR_FCHMODAT || nr == NR_FCHMODAT2 ||
+          nr == NR_FCHOWNAT || nr == NR_UTIMENSAT || nr == NR_CHDIR ||
+          nr == NR_TRUNCATE) {
+        nf = 0;
+        if ((nr == NR_NEWFSTATAT && (args[3] & AT_SYMLINK_NOFOLLOW) != 0) ||
+            (nr == NR_STATX && (args[2] & AT_SYMLINK_NOFOLLOW) != 0) ||
+            (nr == NR_FCHOWNAT && (args[4] & AT_SYMLINK_NOFOLLOW) != 0) ||
+            (nr == NR_UTIMENSAT && (args[3] & AT_SYMLINK_NOFOLLOW) != 0) ||
+            ((nr == NR_FCHMODAT || nr == NR_FCHMODAT2) && (args[3] & AT_SYMLINK_NOFOLLOW) != 0)) {
+          nf = 1;
+        }
+      }
+      ayana_mount_refine_real(&ctx->mount, &m[i], nf, cur, t->ops->gate, &g_mnt_nrs);
       x[pa] = (long)(uintptr_t)cur->real;
       if (da >= 0) x[da] = AT_FDCWD_VAL;
     } else {
@@ -1828,7 +1905,7 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   long r;
 
   if (nr == NR_FCHMODAT || nr == NR_FCHMODAT2 || nr == NR_FCHOWNAT ||
-      nr == NR_MKNODAT || nr == NR_FACCESSAT || nr == NR_FACCESSAT2) {
+      nr == NR_MKNODAT || nr == NR_MKDIRAT || nr == NR_FACCESSAT || nr == NR_FACCESSAT2) {
     r = handle_path_meta_ops(t, ctx, nr, p0, ss0, args);
   } else if (nr == NR_NEWFSTATAT || nr == NR_STATX) {
     r = handle_stat_path(t, ctx, nr, p0, ss0, args);
@@ -1921,7 +1998,8 @@ long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long
   } else if (args[0] == 2L /* P_PGID */) {
     uint32_t vpgid = (id_in <= 0) ? ctx->pid_ns.pgid_virt : (uint32_t)id_in;
     uint32_t rpgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, vpgid);
-    if (rpgid != 0u) id_in = (long)rpgid;
+    if (rpgid == 0u) return -E_CHILD;
+    id_in = (long)rpgid;
   }
   long r = t->ops->gate(NR_WAITID, args[0], id_in, args[2], args[3], args[4], 0);
   if (r == 0 && args[2] != 0) {
@@ -1948,11 +2026,13 @@ long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long 
     if (rpid != 0u) pid_in = (long)rpid;
   } else if (pid_in == 0 && (ctx->pid_ns.is_translated || ctx->shstate.base != NULL)) {
     uint32_t rpgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, ctx->pid_ns.pgid_virt);
-    if (rpgid != 0u) pid_in = -(long)rpgid;
+    if (rpgid == 0u) return -E_CHILD;
+    pid_in = -(long)rpgid;
   } else if (pid_in < -1) {
     uint32_t vpgid = (uint32_t)(-(int64_t)pid_in);
     uint32_t rpgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, vpgid);
-    if (rpgid != 0u) pid_in = -(long)rpgid;
+    if (rpgid == 0u) return -E_CHILD;
+    pid_in = -(long)rpgid;
   }
   long r = t->ops->gate(NR_WAIT4, pid_in, args[1], args[2], args[3], 0, 0);
   if (r > 0) {

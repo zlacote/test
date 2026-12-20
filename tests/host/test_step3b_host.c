@@ -424,6 +424,11 @@ static void test_step3b_anomalies_ab(void) {
   g_last_waitid_id = 0;
   ayana_engine_syscall(&tp, 95, a_widpg, 0);
   check("fix3: waitid(P_PGID, 1) translates virtual pgid 1 -> 4200", g_last_waitid_id == 4200L);
+  long a_w4unk[6] = { -8888, 0, 0, 0, 0, 0 };
+  long a_widunk[6] = { 2 /* P_PGID */, 8888, (long)(uintptr_t)fake_si, 4, 0, 0 };
+  check("fix3b: wait4(-unknown_pgid) & waitid(P_PGID, unknown) -> -ECHILD",
+        ayana_engine_syscall(&tp, 260, a_w4unk, 0) == -ECHILD &&
+        ayana_engine_syscall(&tp, 95, a_widunk, 0) == -ECHILD);
 }
 
 int main(void) {

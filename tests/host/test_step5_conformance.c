@@ -266,6 +266,70 @@ int main(void) {
     long a_umnt[6] = { (long)(uintptr_t)"/ro_src", 0, 0, 0, 0, 0 };
     check("fs: umount2(/ro_src) == 0", ayana_engine_syscall(&t, 39, a_umnt, 0) == 0);
 
+    /* Regression 1: relative paths aliasing sc->tmp (tar ./postrm, git .github, rm -rf dirfd). */
+    long a_dir_open[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp", O_RDONLY | O_DIRECTORY, 0, 0, 0 };
+    long tmp_dfd = ayana_engine_syscall(&t, 56, a_dir_open, 0);
+    check("fs: open /tmp dirfd ok", tmp_dfd >= 0);
+    long a_mkrel[6] = { tmp_dfd, (long)(uintptr_t)".github", 0755, 0, 0, 0 };
+    check("fs: mkdirat(dirfd, '.github') relative path ok",
+          tmp_dfd >= 0 && ayana_engine_syscall(&t, 34, a_mkrel, 0) == 0);
+    long a_oprel[6] = { tmp_dfd, (long)(uintptr_t)"./postrm", O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0 };
+    long rfd = (tmp_dfd >= 0) ? ayana_engine_syscall(&t, 56, a_oprel, 0) : -1;
+    if (rfd >= 0) close((int)rfd);
+    check("fs: openat(dirfd, './postrm', O_CREAT) relative path ok", rfd >= 0);
+    long a_unrel1[6] = { tmp_dfd, (long)(uintptr_t)"./postrm", 0, 0, 0, 0 };
+    long a_unrel2[6] = { tmp_dfd, (long)(uintptr_t)".github", AT_REMOVEDIR, 0, 0, 0 };
+    check("fs: unlinkat(dirfd, rel) removes file & dir cleanly",
+          tmp_dfd >= 0 &&
+          ayana_engine_syscall(&t, 35, a_unrel1, 0) == 0 &&
+          ayana_engine_syscall(&t, 35, a_unrel2, 0) == 0);
+
+    /* Regression 2: mkdirat(0555) raises disk mode to 0755 so root can create files inside! */
+    long a_mk555[6] = { tmp_dfd, (long)(uintptr_t)"ro_dir", 0555, 0, 0, 0 };
+    check("fs: mkdirat(0555) ok & virtual root can still create file inside",
+          tmp_dfd >= 0 && ayana_engine_syscall(&t, 34, a_mk555, 0) == 0);
+    long a_in555[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/ro_dir/inside", O_WRONLY | O_CREAT | O_TRUNC, 0644, 0, 0 };
+    long ifd = ayana_engine_syscall(&t, 56, a_in555, 0);
+    if (ifd >= 0) close((int)ifd);
+    check("fs: create file inside virtual 0555 dir succeeds", ifd >= 0);
+    long a_rm_in[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/ro_dir/inside", 0, 0, 0, 0 };
+    long a_rm_d5[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/ro_dir", AT_REMOVEDIR, 0, 0, 0 };
+    ayana_engine_syscall(&t, 35, a_rm_in, 0);
+    ayana_engine_syscall(&t, 35, a_rm_d5, 0);
+    if (tmp_dfd >= 0) close((int)tmp_dfd);
+
+    /* Regression 3: newfstatat + parent symlink resolution (/tmp/dir_sym -> /etc) + lchown on symlink! */
+    uint8_t stbuf[160];
+    memset(stbuf, 0, sizeof(stbuf));
+    long a_st_sym[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/link_host", (long)(uintptr_t)stbuf, 0, 0, 0 };
+    check("fs: newfstatat follows abs symlink inside rootfs via O_PATH",
+          ayana_engine_syscall(&t, 79, a_st_sym, 0) == 0);
+    long a_lchown_sym[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/link_host", 0, 0, AT_SYMLINK_NOFOLLOW, 0 };
+    check("fs: lchown (fchownat AT_SYMLINK_NOFOLLOW) on symlink succeeds (dpkg parity)",
+          ayana_engine_syscall(&t, 54, a_lchown_sym, 0) == 0);
+
+    /* Parent absolute symlink (/tmp/etc_sym -> /etc): mkdir/unlink inside it stays in rootfs! */
+    long a_sym_dir[6] = { (long)(uintptr_t)"/etc", AT_FDCWD, (long)(uintptr_t)"/tmp/etc_sym", 0, 0, 0 };
+    check("fs: symlinkat('/etc', '/tmp/etc_sym') ok", ayana_engine_syscall(&t, 36, a_sym_dir, 0) == 0);
+    long a_mk_via_sym[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/etc_sym/sub_in_root", 0755, 0, 0, 0 };
+    long a_rm_via_sym[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/etc_sym/sub_in_root", AT_REMOVEDIR, 0, 0, 0 };
+    long a_rm_esym[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/etc_sym", 0, 0, 0, 0 };
+    check("fs: mkdirat/unlinkat through abs dir symlink stays confined in rootfs",
+          ayana_engine_syscall(&t, 34, a_mk_via_sym, 0) == 0 &&
+          ayana_engine_syscall(&t, 35, a_rm_via_sym, 0) == 0 &&
+          ayana_engine_syscall(&t, 35, a_rm_esym, 0) == 0);
+
+    /* Regression 4: vfork child getpid/getppid isolation from parent ctx. */
+    struct ayana_thread vf = t;
+    vf.is_vfork_child = 1u;
+    vf.pid_real = 55555u;
+    vf.pid_virt = 55555u;
+    long z0[6] = {0};
+    check("vfork: child getpid==55555, getppid==1, parent still pid==1",
+          ayana_engine_syscall(&vf, 172, z0, 0) == 55555 &&
+          ayana_engine_syscall(&vf, 173, z0, 0) == 1 &&
+          ayana_engine_syscall(&t, 172, z0, 0) == 1);
+
     /* execve on directory returns -EACCES (exact Linux parity). */
     long lin_exec_dir = linux_raw(__NR_execve, (long)rootdir, 0, 0, 0, 0, 0);
     check("diff: real Linux execve(dir) returns EACCES or EFAULT",

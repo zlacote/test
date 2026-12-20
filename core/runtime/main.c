@@ -362,6 +362,9 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
                                      (void *)(uintptr_t)args[3],
                                      (void *)(uintptr_t)args[4],
                                      cslot);
+    if (r > 0 && is_vfork) {
+      ayana_min_record_child(t, (uint32_t)r);
+    }
     if (r < 0 || is_vfork) {
       /* On CLONE_VFORK the kernel wakes the parent only after the child has
        * exec'd or exited, so reclaiming cslot here is leak-free and race-free. */

@@ -134,6 +134,18 @@ int  ayana_mount_resolve_at(const struct ayana_mount_table *mt,
 /* Open a path using openat2(RESOLVE_IN_ROOT) on root DIR mounts when possible
  * (section 4.6), falling back cleanly on legacy prefixed symlinks, tripwire
  * EACCES, cross-mount EXDEV, or ENOSYS. */
+/* Resolve an existing path (or its parent directory when `nofollow` is set or
+ * the final leaf does not exist yet) inside root_fd using openat2(O_PATH,
+ * RESOLVE_IN_ROOT) so absolute symlinks inside the container rootfs
+ * (e.g. /etc/alternatives, /var/run -> /run, /etc/ssl/certs) never escape
+ * to Android's root. Updates `sc->real` if resolved. */
+int ayana_mount_refine_real(const struct ayana_mount_table *mt,
+                            const struct ayana_mount_match *m,
+                            int nofollow,
+                            struct ayana_mount_scratch *sc,
+                            ayana_gate_fn gate,
+                            const struct ayana_mount_syscalls *nrs);
+
 long ayana_mount_open(const struct ayana_mount_table *mt,
                       long dirfd,
                       const char *raw_path,
