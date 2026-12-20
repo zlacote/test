@@ -57,7 +57,14 @@ for obj in $CORE_OBJS build/obj-arm64/main.o; do
     exit 1
   fi
 done
-echo "arm64 core object invariants OK: 0 external symbols, stack frames <= 512 B"
+RESOLVED_DEFS=$(for obj in $CORE_OBJS build/obj-arm64/main.o build/obj-arm64/start_aarch64.o; do "$NM" --defined-only "$obj" | awk '{print $3}'; done | sort -u)
+UNRESOLVED=$(for obj in $CORE_OBJS build/obj-arm64/main.o; do "$NM" -u "$obj" | awk '$2 ~ /^ayana_/ {print $2}'; done | sort -u | awk '$0 != "ayana_syscalls_aarch64"' | comm -23 - <(echo "$RESOLVED_DEFS"))
+if [ -n "$UNRESOLVED" ]; then
+  echo "ERROR: ayana_* symbols referenced but not defined in arm64 core objects:"
+  echo "$UNRESOLVED"
+  exit 1
+fi
+echo "arm64 core object invariants OK: 0 external symbols, ayana_* references resolve, stack frames <= 512 B"
 
 # Step 1 verification binary (BPF simulator, dispatch, live seccomp).
 "$CC" $TGT -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror $PAGE \

@@ -242,14 +242,14 @@ int test_bpf_sim_run(void) {
     memset(&d, 0, sizeof(d));
     d.arch = AYANA_AUDIT_ARCH_AARCH64;
     d.instruction_pointer = 0x5500001234ULL;
-    d.nr = 124; check_eq("census 124", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 278; check_eq("census 278", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 124; check_eq("census sched_yield", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 278; check_eq("census getrandom", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
     d.nr = 289; check_eq("census 289", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
     d.nr = 290; check_eq("census 290", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
     d.nr = 295; check_eq("census 295", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 350; check_eq("census 350", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 350; check_eq("census hole 350", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
     d.nr = 423; check_eq("census 423", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 56;  check_eq("census 56 keeps ENGINE", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
+    d.nr = 56;  check_eq("census openat keeps ENGINE tag", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
     d.nr = 451; check_eq("census 451 keeps DESC", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_DESC);
     d.nr = 168; check_eq("non-census 168 allow", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_ALLOW);
 

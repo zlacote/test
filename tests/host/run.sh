@@ -37,6 +37,18 @@ if [ "$(uname -m)" = "x86_64" ]; then
   UACCESS_ARCH_OBJ="build/obj/uaccess_x86_64.o"
 fi
 
+# Every ayana_* reference in the core objects must be defined by a core object
+# (or the uaccess arch object). Only the generated table symbol, which the test
+# binaries provide, is allowed to stay unresolved, as in step 1.
+RESOLVED_DEFS=$(for obj in $CORE_OBJS $UACCESS_ARCH_OBJ; do "$NM" --defined-only "$obj" | awk '{print $3}'; done | sort -u)
+UNRESOLVED=$(for obj in $CORE_OBJS $UACCESS_ARCH_OBJ; do "$NM" -u "$obj" | awk '$2 ~ /^ayana_/ {print $2}'; done | sort -u | awk '$0 != "ayana_syscalls_aarch64"' | comm -23 - <(echo "$RESOLVED_DEFS"))
+if [ -n "$UNRESOLVED" ]; then
+  echo "ERROR: ayana_* symbols referenced but not defined in core objects:"
+  echo "$UNRESOLVED"
+  exit 1
+fi
+echo "  ayana_* references resolve inside core objects (except ayana_syscalls_aarch64)"
+
 echo "=== 3. Build and run host tests ==="
 CFLAGS_HOST="-std=c11 -O2 -Wall -Wextra -Werror -Icore/include -Ibuild/gen"
 "$CC" $CFLAGS_HOST tests/host/test_bpf_sim.c build/obj/filter.o build/obj/dispatch.o -o build/bin/test_bpf_sim

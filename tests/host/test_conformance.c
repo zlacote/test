@@ -206,7 +206,10 @@ static int install_runtime_filter(const struct ayana_syscall_mask *census) {
 static int run_child_case(const char *name, int (*fn)(void)) {
   fflush(stdout);
   pid_t p = fork();
-  if (p < 0) return 1;
+  if (p < 0) {
+    printf("  FAIL %-24s fork errno=%d\n", name, errno);
+    return 1;
+  }
   if (p == 0) { alarm(5); _exit(fn() & 0xff); }
   int st = 0;
   waitpid(p, &st, 0);
@@ -247,14 +250,17 @@ static int case_desc_and_dispatch(void) {
   if (install_runtime_filter(NULL) != 0) return 30;
   int pfd[2] = {-1, -1};
   if (ayana_test_rawsvc(59, (long)pfd, 0, 0, 0, 0, 0) != 0) return 31;
-  const char msg[] = "ayana";
-  char buf[16] = {0};
-  if (ayana_test_rawsvc(64, pfd[1], (long)msg, 5, 0, 0, 0) != 5) return 32;
-  if (ayana_test_rawsvc(63, pfd[0], (long)buf, 5, 0, 0, 0) != 5) return 33;
-  if (memcmp(buf, msg, 5) != 0) return 34;
+  const char msg[] = "ayana-step1";
+  char buf[32];
+  memset(buf, 0, sizeof(buf));
+  if (ayana_test_rawsvc(64, pfd[1], (long)msg, (long)(sizeof(msg) - 1), 0, 0, 0) != (long)(sizeof(msg) - 1)) return 32;
+  if (ayana_test_rawsvc(63, pfd[0], (long)buf, (long)(sizeof(msg) - 1), 0, 0, 0) != (long)(sizeof(msg) - 1)) return 33;
+  if (memcmp(buf, msg, sizeof(msg) - 1) != 0) return 34;
   ayana_test_rawsvc(57, pfd[0], 0, 0, 0, 0, 0);
   ayana_test_rawsvc(57, pfd[1], 0, 0, 0, 0, 0);
-  return (g_stats.tag_desc >= 5u && g_stats.direct_dispatches >= 2u) ? 0 : 35;
+  if (g_stats.tag_desc < 5u) return 35;
+  if (g_stats.direct_dispatches < 2u) return 36;
+  return 0;
 }
 
 static int case_platform_override(void) {
@@ -278,7 +284,7 @@ static int case_census_and_untagged(void) {
   if (install_runtime_filter(&census) != 0) return 50;
   uint64_t val = 0;
   if (ayana_test_rawsvc(278, (long)&val, sizeof(val), 0, 0, 0, 0) != (long)sizeof(val)) return 51;
-  if (g_stats.tag_platform != 1u) return 52;
+  if (g_stats.tag_platform != 1u || g_stats.last_tag != AYANA_TAG_PLATFORM) return 52;
   struct sock_filter pf[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned int)offsetof(struct seccomp_data, nr)),
       BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 124, 0, 1),
@@ -288,7 +294,8 @@ static int case_census_and_untagged(void) {
   struct sock_fprog pprog = { .len = 4, .filter = pf };
   if (ayana_test_gate(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, (long)&pprog, 0, 0, 0) != 0) return 53;
   if (ayana_test_rawsvc(124, 0, 0, 0, 0, 0, 0) != -EPERM) return 54;
-  return g_stats.tag_untagged == 1u ? 0 : 55;
+  if (g_stats.tag_untagged != 1u || g_stats.last_tag != 0u) return 55;
+  return 0;
 }
 
 static int run_live_conformance(void) {
