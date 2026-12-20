@@ -36,8 +36,10 @@
 .globl ayana_gate_end
 .globl ayana_gate
 .globl ayana_sigreturn_gate
+.globl ayana_clone_thread_gate
 .type ayana_gate, %function
 .type ayana_sigreturn_gate, %function
+.type ayana_clone_thread_gate, %function
 ayana_gate_start:
 ayana_gate:
   hint #34                /* bti c */
@@ -57,6 +59,24 @@ ayana_sigreturn_gate:
   mov x8, #139            /* __NR_rt_sigreturn */
   svc #0
   brk #0
+
+/*
+ * Thread / vfork clone gate (execution-model 4.8, decision B21).
+ * long ayana_clone_thread_gate(flags, child_boot_sp, ptid, tls, ctid, child_slot)
+ */
+.balign 16
+ayana_clone_thread_gate:
+  hint #34                /* bti c */
+  sub x1, x1, #16
+  str x5, [x1]
+  mov x8, #220            /* __NR_clone */
+  svc #0
+  cbnz x0, 1f
+  ldr x0, [sp]
+  add sp, sp, #16
+  b ayana_thread_child_trampoline
+1:
+  ret
 ayana_gate_end:
 
 .text
@@ -223,3 +243,61 @@ ayana_jump_to_program:
   mov x29, xzr
   mov x30, xzr
   br x17
+
+/*
+ * Child entry trampoline for threads and vfork children (4.8, B6, B21).
+ */
+.balign 16
+.globl ayana_thread_child_trampoline
+.type ayana_thread_child_trampoline, %function
+ayana_thread_child_trampoline:
+  hint #34                /* bti c */
+  mov x29, xzr
+  bl ayana_thread_child_start
+  mov sp, x0
+  b ayana_sigreturn_gate
+
+/*
+ * Safe thread exit without standing on freed runtime stack (4.3, B26):
+ * void ayana_thread_exit_on_user_stack(long code, uint64_t user_sp,
+ *                                      struct ayana_stack_pool *pool,
+ *                                      struct ayana_thread_slot *slot)
+ */
+.balign 16
+.globl ayana_thread_exit_on_user_stack
+.type ayana_thread_exit_on_user_stack, %function
+ayana_thread_exit_on_user_stack:
+  hint #34                /* bti c */
+  mov x19, x0
+  mov x20, x1
+  mov x21, x2
+  mov x22, x3
+
+  sub sp, sp, #16
+  mvn x9, xzr
+  str x9, [sp]
+  mov x0, #135            /* __NR_rt_sigprocmask */
+  mov x1, #2              /* SIG_SETMASK */
+  mov x2, sp
+  mov x3, xzr
+  mov x4, #8
+  mov x5, xzr
+  mov x6, xzr
+  bl ayana_gate
+
+  bic x9, x20, #15
+  mov sp, x9
+
+  mov x0, x21
+  mov x1, x22
+  bl ayana_stacks_free
+
+  mov x0, #93             /* __NR_exit */
+  mov x1, x19
+  mov x2, xzr
+  mov x3, xzr
+  mov x4, xzr
+  mov x5, xzr
+  mov x6, xzr
+  bl ayana_gate
+  brk #0

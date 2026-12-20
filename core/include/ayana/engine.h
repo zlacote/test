@@ -43,6 +43,7 @@ struct ayana_thread {
   uint64_t window_size;
   uint64_t user_sp;
   void *sig_state;
+  void *arena;
   uint32_t cond_flags;
   uint32_t tid_real;
   uint32_t tid_virt;
@@ -50,6 +51,7 @@ struct ayana_thread {
   uint32_t pid_virt;
   uint32_t page_size;
   uint32_t lock_depth;
+  uint32_t is_vfork_child;
   void *engine_ctx;
 };
 

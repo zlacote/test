@@ -15,6 +15,7 @@
 #include <stdint.h>
 #include "ayana/alloc.h"
 #include "ayana/engine.h"
+#include "ayana/keeper_ipc.h"
 #include "ayana/signals.h"
 
 #define AYANA_SLOT_SHIFT       18u
@@ -42,6 +43,8 @@ struct ayana_thread_slot {
   struct ayana_thread_sig_state sig; /* offset 0x30: virt_mask at 0x30 */
   struct ayana_thread thread;
   struct ayana_arena arena;
+  struct ayana_keeper_conn keeper;
+  uint64_t child_entry_frame;
   uint64_t saved_ret_pc;
   uint64_t saved_ret_sp;
 };

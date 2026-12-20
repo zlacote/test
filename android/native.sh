@@ -40,7 +40,7 @@ mkdir -p build/gen build/obj-arm64
 python3 tools/gen-syscalls.py --arch aarch64 --out-dir build/gen
 
 CORE_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Icore/include -Ibuild/gen"
-CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals engine_min"
+CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals token shared_state keeper_ipc engine_min"
 CORE_OBJS=""
 for mod in $CORE_MODS; do
   "$CC" $TGT $CORE_FS -c "core/runtime/${mod}.c" -o "build/obj-arm64/${mod}.o"
@@ -94,5 +94,8 @@ echo "libayanart.so built cleanly: 0 undefined symbols"
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
   -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
   -o "$OUT/libayanastep2b.so" tests/host/test_step2b_device.c
+"$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
+  -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
+  -o "$OUT/libayanastep2c.so" tests/host/test_step2c_device.c
 
 file "$OUT"/* || true
