@@ -32,7 +32,6 @@ int ayana_stacks_init(struct ayana_stack_pool *sp,
 struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
   if (!sp) return NULL;
 
-  /* 1. Try lock-free freelist pop (ABA-safe tagged head). */
   uint64_t head = __atomic_load_n(&sp->free_head, __ATOMIC_ACQUIRE);
   while ((uint32_t)head != AYANA_SLOT_NONE) {
     uint32_t idx = (uint32_t)head;
@@ -44,12 +43,12 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
       __atomic_store_n(&slot->in_use, 1u, __ATOMIC_RELEASE);
       ayana_arena_reset(&slot->arena);
+      ayana_sig_thread_init(&slot->sig);
       slot->thread.lock_depth = 0u;
       return slot;
     }
   }
 
-  /* 2. Lazily carve a fresh slot and establish its 2 guard pages (PROT_NONE). */
   uint32_t idx = __atomic_load_n(&sp->carved, __ATOMIC_RELAXED);
   for (;;) {
     if (idx >= sp->capacity) return NULL;
@@ -61,7 +60,6 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
 
   uint64_t sbase = sp->base + ((uint64_t)idx << AYANA_SLOT_SHIFT);
   if (sp->mprotect_cb) {
-    /* PROT_NONE == 0 on Linux. */
     if (sp->mprotect_cb((void *)(uintptr_t)sbase, AYANA_SLOT_GUARD_SIZE, 0) != 0 ||
         sp->mprotect_cb((void *)(uintptr_t)(sbase + AYANA_SLOT_GUARD2_OFF), AYANA_SLOT_GUARD_SIZE, 0) != 0) {
       return NULL;
@@ -77,6 +75,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
   slot->alt_stack_base = sbase + AYANA_SLOT_ALT_OFF;
   slot->alt_stack_size = AYANA_SLOT_ALT_SIZE;
   slot->rt_stack_top = (sbase + AYANA_SLOT_ALT_OFF + AYANA_SLOT_ALT_SIZE) & ~15ULL;
+  ayana_sig_thread_init(&slot->sig);
   ayana_arena_init(&slot->arena, sp->alloc_pool);
   __atomic_store_n(&slot->in_use, 1u, __ATOMIC_RELEASE);
   return slot;
@@ -119,6 +118,7 @@ void ayana_stacks_post_fork(struct ayana_stack_pool *sp,
     if (s == keep_slot) continue;
     s->in_use = 0u;
     ayana_arena_reset(&s->arena);
+    ayana_sig_thread_init(&s->sig);
     s->next_free = head_idx;
     head_idx = i;
   }

@@ -14,7 +14,7 @@ echo "=== 1. Generate syscall table and BPF filter ==="
 
 echo "=== 2. Compile freestanding core objects + invariant checks ==="
 CFLAGS_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror -Wframe-larger-than=512 -Icore/include -Ibuild/gen"
-CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load engine_min"
+CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals engine_min"
 CORE_OBJS=""
 for mod in $CORE_MODS; do
   "$CC" $CFLAGS_FS -c "core/runtime/${mod}.c" -o "build/obj/${mod}.o"
@@ -29,7 +29,7 @@ for obj in $CORE_OBJS; do
     exit 1
   fi
 done
-echo "  invariants OK: 0 external symbols across all core objects, stack frames <= 512 B"
+echo "  invariants OK: 0 external symbols across all 12 core objects, stack frames <= 512 B"
 
 UACCESS_ARCH_OBJ=""
 if [ "$(uname -m)" = "x86_64" ]; then
@@ -43,8 +43,10 @@ CFLAGS_HOST="-std=c11 -O2 -Wall -Wextra -Werror -Icore/include -Ibuild/gen"
 "$CC" $CFLAGS_HOST tests/host/test_dispatch.c build/obj/dispatch.o -o build/bin/test_dispatch
 "$CC" $CFLAGS_HOST tests/host/test_conformance.c build/obj/filter.o build/obj/dispatch.o -o build/bin/test_conformance
 "$CC" $CFLAGS_HOST tests/host/test_step2a_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step2a_host
+"$CC" $CFLAGS_HOST tests/host/test_step2b_host.c $CORE_OBJS $UACCESS_ARCH_OBJ -o build/bin/test_step2b_host
 
 ./build/bin/test_bpf_sim
 ./build/bin/test_dispatch
 ./build/bin/test_conformance
 ./build/bin/test_step2a_host
+./build/bin/test_step2b_host

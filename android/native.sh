@@ -34,13 +34,13 @@ PAGE="-Wl,-z,max-page-size=16384"
   -mno-outline-atomics -O2 $PAGE -Wl,--image-base=0x10000000 \
   -o "$OUT/libayanarun.so" launcher/ayana-run.c
 # Milestone 1: generated tables, freestanding core objects + invariant checks,
-# Step 1 verification binary, Step 2a fixed-address runtime (libayanart.so),
-# and Step 2a on-device payload (libayanastep2a.so).
+# Step 1 verification binary, Step 2a/2b fixed-address runtime (libayanart.so),
+# and on-device payloads (libayanastep2a.so, libayanastep2b.so).
 mkdir -p build/gen build/obj-arm64
 python3 tools/gen-syscalls.py --arch aarch64 --out-dir build/gen
 
 CORE_FS="-std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-protector -mno-outline-atomics -mbranch-protection=bti -Wall -Wextra -Werror -Wframe-larger-than=512 -Icore/include -Ibuild/gen"
-CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load engine_min"
+CORE_MODS="filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals engine_min"
 CORE_OBJS=""
 for mod in $CORE_MODS; do
   "$CC" $TGT $CORE_FS -c "core/runtime/${mod}.c" -o "build/obj-arm64/${mod}.o"
@@ -66,7 +66,7 @@ echo "arm64 core object invariants OK: 0 external symbols, stack frames <= 512 B
   tests/host/test_conformance.c tests/host/test_bpf_sim.c tests/host/test_dispatch.c \
   build/obj-arm64/filter.o build/obj-arm64/dispatch.o
 
-# Step 2a freestanding fixed-address runtime binary at 0x7f00000000 (1 GB window).
+# Freestanding fixed-address runtime binary at 0x7f00000000 (1 GB window).
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
   -mno-outline-atomics -mbranch-protection=bti -O2 $PAGE \
   -Wl,--image-base=0x7f00000000 \
@@ -80,9 +80,12 @@ if [ -n "$undef_rt" ]; then
 fi
 echo "libayanart.so built cleanly: 0 undefined symbols"
 
-# Step 2a on-device static payload executed inside libayanart.so.
+# Step 2a & 2b on-device static payloads executed inside libayanart.so.
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
   -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
   -o "$OUT/libayanastep2a.so" tests/host/test_step2a_device.c
+"$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
+  -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
+  -o "$OUT/libayanastep2b.so" tests/host/test_step2b_device.c
 
 file "$OUT"/* || true

@@ -16,7 +16,7 @@ CFLAGS_FREESTANDING := -std=c11 -O2 -ffreestanding -fno-builtin -fno-stack-prote
 EXTRA_CFLAGS ?=
 
 GEN_HEADERS := $(GEN_DIR)/syscall_table_gen.h $(GEN_DIR)/bpf_filter_gen.h
-CORE_MODS := filter dispatch util uaccess alloc stacks fd_policy brk elf_load engine_min
+CORE_MODS := filter dispatch util uaccess alloc stacks fd_policy brk elf_load prog_seccomp signals engine_min
 OBJS := $(addprefix $(OBJ_DIR)/,$(addsuffix .o,$(CORE_MODS)))
 
 .PHONY: all generate check-invariants clean

@@ -7,26 +7,19 @@
  *   [+0x24000, +0x28000)  16 KB upper guard page (PROT_NONE)
  *   [+0x28000, +0x2c000)  16 KB thread slot metadata (struct ayana_thread_slot)
  *   [+0x2c000, +0x40000)  reserved padding to 256 KB power-of-two boundary
- *
- * Keeping the trap handler on this registered 128 KB sigaltstack ensures
- * Linux's on_sig_stack(sp) stays true throughout SIGSYS handling, so nested
- * signals (SIGSEGV/SIGBUS inside guarded copies, or async signals) push
- * their frames below current sp instead of resetting sp to the top and
- * clobbering the active SIGSYS rt_sigframe.
- *
- * Given any sp inside a slot, slot_base = sp & ~(AYANA_SLOT_STRIDE - 1),
- * giving O(1) thread identification with zero syscalls and zero locks.
  */
 #ifndef AYANA_STACKS_H
 #define AYANA_STACKS_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "ayana/alloc.h"
 #include "ayana/engine.h"
+#include "ayana/signals.h"
 
 #define AYANA_SLOT_SHIFT       18u
 #define AYANA_SLOT_STRIDE      (1ULL << AYANA_SLOT_SHIFT)  /* 256 KB */
-#define AYANA_SLOT_GUARD_SIZE  0x04000ULL                  /* 16 KB (4K & 16K safe) */
+#define AYANA_SLOT_GUARD_SIZE  0x04000ULL                  /* 16 KB */
 #define AYANA_SLOT_ALT_OFF     0x04000ULL
 #define AYANA_SLOT_ALT_SIZE    0x20000ULL                  /* 128 KB */
 #define AYANA_SLOT_GUARD2_OFF  0x24000ULL
@@ -38,26 +31,35 @@
 typedef long (*ayana_mprotect_fn)(void *addr, uint64_t len, int prot);
 
 struct ayana_thread_slot {
-  uint32_t magic;
-  uint32_t index;
-  uint32_t next_free;       /* freelist link when unused */
-  uint32_t in_use;          /* 1 = allocated, 0 = free */
-  uint64_t slot_base;
-  uint64_t alt_stack_base;
-  uint64_t alt_stack_size;
-  uint64_t rt_stack_top;    /* highest usable aligned sp of the 128 KB stack */
+  uint32_t magic;            /* offset 0x00 */
+  uint32_t index;            /* offset 0x04 */
+  uint32_t next_free;        /* offset 0x08 */
+  uint32_t in_use;           /* offset 0x0c */
+  uint64_t slot_base;        /* offset 0x10 */
+  uint64_t alt_stack_base;   /* offset 0x18 (read by ayana_sig_return_stub) */
+  uint64_t alt_stack_size;   /* offset 0x20 (read by ayana_sig_return_stub) */
+  uint64_t rt_stack_top;     /* offset 0x28 */
+  struct ayana_thread_sig_state sig; /* offset 0x30: virt_mask at 0x30 */
   struct ayana_thread thread;
   struct ayana_arena arena;
   uint64_t saved_ret_pc;
   uint64_t saved_ret_sp;
 };
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(offsetof(struct ayana_thread_slot, alt_stack_base) == 0x18, "slot alt_stack_base offset");
+_Static_assert(offsetof(struct ayana_thread_slot, alt_stack_size) == 0x20, "slot alt_stack_size offset");
+_Static_assert(offsetof(struct ayana_thread_slot, sig) == 0x30, "slot sig offset");
+_Static_assert(offsetof(struct ayana_thread_sig_state, virt_mask) == 0x00, "sig virt_mask offset");
+_Static_assert(sizeof(struct ayana_thread_slot) <= 0x4000u, "slot fits in 16 KB metadata page");
+#endif
+
 struct ayana_stack_pool {
   uint64_t base;
   uint64_t size;
   uint32_t capacity;
-  uint32_t carved;          /* atomic high-water mark of lazily carved slots */
-  uint64_t free_head;       /* ABA-tagged: (gen << 32) | index */
+  uint32_t carved;
+  uint64_t free_head;
   ayana_mprotect_fn mprotect_cb;
   struct ayana_alloc_pool *alloc_pool;
 };

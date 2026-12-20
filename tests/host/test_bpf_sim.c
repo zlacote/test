@@ -1,5 +1,11 @@
 /*
  * Host & on-device BPF simulator test for Ayana's generated seccomp filter.
+ *
+ * Executes the exact sock_filter bytecode produced by ayana_filter_build()
+ * in a strict classic-BPF VM and verifies every aarch64 syscall number,
+ * out-of-range numbers, mmap/futex argument checks, gate range boundaries,
+ * 32-bit arm fallback, unknown-arch trapping, coalesced census ranges,
+ * and error paths.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +41,7 @@ static void check_eq(const char *label, uint32_t got, uint32_t exp) {
 static uint32_t read_u32_le(const struct ayana_seccomp_data *d, uint32_t off) {
   const uint8_t *p = (const uint8_t *)d;
   if (off + 4u > sizeof(*d) || (off & 3u) != 0u) {
+    fprintf(stderr, "  FAIL bpf_vm: out-of-bounds load offset %u\n", off);
     g_failures++;
     return 0;
   }
@@ -74,10 +81,10 @@ static void verify_bpf_structure(const struct ayana_sock_filter *prog, uint32_t 
     if (cls == AYANA_BPF_JMP) {
       uint16_t op = prog[i].code & 0xf0u;
       if (op == AYANA_BPF_JA) {
-        check_eq("bpf ja bounds", (i + 1u + prog[i].k < len) ? 1u : 0u, 1u);
+        check_eq("bpf ja target in bounds", (i + 1u + prog[i].k < len) ? 1u : 0u, 1u);
       } else {
-        check_eq("bpf jt bounds", (i + 1u + prog[i].jt < len) ? 1u : 0u, 1u);
-        check_eq("bpf jf bounds", (i + 1u + prog[i].jf < len) ? 1u : 0u, 1u);
+        check_eq("bpf jt target in bounds", (i + 1u + prog[i].jt < len) ? 1u : 0u, 1u);
+        check_eq("bpf jf target in bounds", (i + 1u + prog[i].jf < len) ? 1u : 0u, 1u);
       }
     }
   }
@@ -96,10 +103,14 @@ int test_bpf_sim_run(void) {
   cfg.gate32_hi = 0xe0001040u;
 
   int len = ayana_filter_build(&cfg, prog, 512);
-  if (len <= 0) return 1;
+  if (len <= 0) {
+    fprintf(stderr, "  FAIL ayana_filter_build returned %d\n", len);
+    return 1;
+  }
   verify_bpf_structure(prog, (uint32_t)len);
 
   struct ayana_seccomp_data d;
+  /* 1. Verify every syscall 0..511 against the description table. */
   for (uint32_t nr = 0; nr < AYANA_MAX_SYSCALL_NR; nr++) {
     const struct ayana_syscall_desc *sc = &ayana_syscalls_aarch64[nr];
     memset(&d, 0, sizeof(d));
@@ -117,11 +128,13 @@ int test_bpf_sim_run(void) {
       d.args[3] = MAP_SHARED | MAP_ANONYMOUS;
       check_eq("mmap shared anon", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
       d.args[3] = MAP_SHARED_VALIDATE | MAP_ANONYMOUS;
-      check_eq("mmap shared_val", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
+      check_eq("mmap shared_val anon", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
       d.args[3] = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
-      check_eq("mmap fixed", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
+      check_eq("mmap fixed anon", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
       d.args[3] = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE;
-      check_eq("mmap fixed_nr", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
+      check_eq("mmap fixed_noreplace", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
+      d.args[3] = MAP_SHARED;
+      check_eq("mmap shared file", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
     } else if (sc->bpf_rule == AYANA_BPF_FUTEX) {
       static const uint32_t mods[4] = {0u, 0x80u, 0x100u, 0x180u};
       for (uint32_t op = 0; op < 16u; op++) {
@@ -141,7 +154,17 @@ int test_bpf_sim_run(void) {
     }
   }
 
-  /* Gate boundaries & arch checks. */
+  /* 2. Out-of-range syscall numbers pass to kernel (returns ENOSYS). */
+  static const int32_t oob[4] = {-1, 512, 513, 99999};
+  for (int i = 0; i < 4; i++) {
+    memset(&d, 0, sizeof(d));
+    d.arch = AYANA_AUDIT_ARCH_AARCH64;
+    d.instruction_pointer = 0x5500001000ULL;
+    d.nr = oob[i];
+    check_eq("oob nr", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_ALLOW);
+  }
+
+  /* 3. Gate IP range boundaries (even for engine syscalls like openat=56). */
   memset(&d, 0, sizeof(d));
   d.arch = AYANA_AUDIT_ARCH_AARCH64;
   d.nr = 56;
@@ -153,26 +176,31 @@ int test_bpf_sim_run(void) {
   check_eq("gate64 hi-4", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_ALLOW);
   d.instruction_pointer = cfg.gate64_hi;
   check_eq("gate64 hi", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
+  d.instruction_pointer = (cfg.gate64_lo & 0xffffffffULL) | (0x7eULL << 32);
+  check_eq("gate64 wrong hi32", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
 
+  /* 4. 32-bit ARM handling and unknown architectures. */
+  memset(&d, 0, sizeof(d));
   d.arch = AYANA_AUDIT_ARCH_ARM;
+  d.nr = 1;
   d.instruction_pointer = 0xe0001004ULL;
-  check_eq("arm32 gate", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_ALLOW);
+  check_eq("arm32 inside gate", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_ALLOW);
   d.instruction_pointer = 0x00010000ULL;
-  check_eq("arm32 outside", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ARCH32);
+  check_eq("arm32 outside gate", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ARCH32);
 
   d.arch = AYANA_AUDIT_ARCH_X86_64;
   d.instruction_pointer = cfg.gate64_lo;
-  check_eq("unknown arch", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
+  check_eq("unknown arch trapped", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
 
-  /* Census bitmap with singletons + a contiguous range (295..423 like Android!). */
+  /* 5. Census bitmap with singletons + contiguous range coalescing + dedup. */
   struct ayana_syscall_mask census;
   ayana_mask_zero(&census);
   ayana_mask_set(&census, 56u);  /* already ENGINE -> deduplicated */
-  ayana_mask_set(&census, 451u); /* already DESC -> deduplicated in BPF, forced ENGINE in dispatch */
+  ayana_mask_set(&census, 451u); /* already DESC -> deduplicated in BPF */
   ayana_mask_set(&census, 278u); /* UNTRAPPED -> singleton */
   ayana_mask_set(&census, 289u); /* UNTRAPPED -> range 289..290 */
   ayana_mask_set(&census, 290u);
-  for (uint32_t r = 295u; r <= 423u; r++) ayana_mask_set(&census, r); /* 129-nr range -> 3 insns! */
+  for (uint32_t r = 295u; r <= 423u; r++) ayana_mask_set(&census, r);
 
   cfg.gate32_lo = 0;
   cfg.gate32_hi = 0;
@@ -180,7 +208,6 @@ int test_bpf_sim_run(void) {
   int len2 = ayana_filter_build(&cfg, prog, 512);
   check_eq("census build ok", len2 > 0 ? 1u : 0u, 1u);
   if (len2 > 0) {
-    /* 1 singleton (2) + 2 ranges (3+3) = +8 insns, -4 for arm32 gate = len + 4. */
     check_eq("census range coalescing len", (uint32_t)len2, (uint32_t)(len - 4 + 8));
     verify_bpf_structure(prog, (uint32_t)len2);
 
@@ -193,13 +220,27 @@ int test_bpf_sim_run(void) {
     d.nr = 295; check_eq("census 295", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
     d.nr = 350; check_eq("census 350", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
     d.nr = 423; check_eq("census 423", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 424; check_eq("non-census 424", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
-    d.nr = 124; check_eq("non-census 124", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_ALLOW);
+    d.nr = 56;  check_eq("census 56 keeps ENGINE", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
     d.nr = 451; check_eq("census 451 keeps DESC", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_DESC);
+    d.nr = 124; check_eq("non-census 124 allow", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_ALLOW);
+
+    d.instruction_pointer = cfg.gate64_lo;
+    d.nr = 278; check_eq("census gate still allowed", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_ALLOW);
+
+    d.arch = AYANA_AUDIT_ARCH_ARM;
+    d.instruction_pointer = 0xe0001004ULL;
+    check_eq("arm32 no gate traps", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ARCH32);
   }
 
-  check_eq("null cfg", (uint32_t)ayana_filter_build(NULL, prog, 512), (uint32_t)-22);
-  check_eq("tiny buf", (uint32_t)ayana_filter_build(&cfg, prog, 10), (uint32_t)-12);
+  /* 6. Error paths. */
+  check_eq("null cfg -> -EINVAL", (uint32_t)ayana_filter_build(NULL, prog, 512), (uint32_t)-22);
+  check_eq("tiny buf -> -ENOMEM", (uint32_t)ayana_filter_build(&cfg, prog, 10), (uint32_t)-12);
+  cfg.gate64_lo = 0x7f00002000ULL;
+  cfg.gate64_hi = 0x7f00001000ULL;
+  check_eq("inverted gate -> -EINVAL", (uint32_t)ayana_filter_build(&cfg, prog, 512), (uint32_t)-22);
+  cfg.gate64_lo = 0x7effffff00ULL;
+  cfg.gate64_hi = 0x7f00000100ULL;
+  check_eq("4GB-crossing gate -> -EINVAL", (uint32_t)ayana_filter_build(&cfg, prog, 512), (uint32_t)-22);
 
   printf("  bpf_sim: %d checks, %d failures (filter_len=%d insns, census_len=%d insns)\n",
          g_checks, g_failures, len, len2);
