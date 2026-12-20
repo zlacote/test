@@ -2138,6 +2138,16 @@ Measured for snapshots and engines: page hashing 15.6 GB/s (~6 ms per
 Costs on device: plain syscall 0.21-0.27 us, trapped 0.92-0.96 us; getxattr
 2.5-3.7 us; stat 1.7-2.0 us; process start through the runtime ~1.5 ms.
 
+Milestone 1 verified on the reference Galaxy S23 (traps only, libayanart.so
+plus libayanakeeper.so running unmodified Debian 13 arm64): untrapped
+getrandom 0.44 us/op; trapped getpid 1.33 us/op; trapped openat+close inside
+rootfs 8.81 us/op; keeper-served /proc VFD open+read+close 76.2 us/op; 10x
+/usr/bin/true 36-66 ms; ls -lR /usr/share/ 391 ms (before O_PATH stat fast
+path); full apt-get update, apt-get install (python3, git, ca-certificates,
+gcc, libc6-dev, libcrypt-dev; 14 278 files installed), multithreaded
+python3 3.13.5 (73 ms), native gcc -O2 compile+run (242 ms), and HTTPS
+git clone --depth 1 (1.2 s) all exited with rc=0.
+
 --------------------------------------------------------------------------
 ## 12a. Diagnostics and testing
 

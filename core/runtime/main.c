@@ -256,11 +256,6 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
   ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_UNBLOCK, (long)(uintptr_t)&bit, 0, 8, 0, 0);
 }
 
-static inline int rt_uc_in_window(const struct ayana_thread *t, const ucontext_t *uc) {
-  return ayana_overlaps_window((uint64_t)uc->uc_mcontext.pc, 4u, t->window_base, t->window_size) ||
-         ayana_overlaps_window((uint64_t)uc->uc_mcontext.sp, 16u, t->window_base, t->window_size);
-}
-
 /* Runtime trampoline for all program-installed signal handlers (4.4). */
 __attribute__((used))
 void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
@@ -269,8 +264,9 @@ void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_t
 
   /* Defer asynchronous signals arriving while inside the runtime -- including
    * the SIGSYS/SIGFAULT entry prologues before in_runtime=1 and return stub. */
-  if (__atomic_load_n(&slot->sig.in_runtime, __ATOMIC_ACQUIRE) != 0u ||
-      rt_uc_in_window(t, uc)) {
+  if (ayana_sig_should_defer(t, &slot->sig,
+                             (uint64_t)uc->uc_mcontext.pc,
+                             (uint64_t)uc->uc_mcontext.sp)) {
     ayana_sig_defer_push(&slot->sig, t->header, sig, (const struct ayana_siginfo_raw *)si);
     return;
   }
@@ -404,6 +400,7 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
     slot->sig.deferred_head = 0u;
     slot->sig.deferred_tail = 0u;
     slot->sig.deferred_count = 0u;
+    slot->sig.has_saved_mask = 0u;
     __atomic_store_n(&t->header->pending_exit_work, 0ULL, __ATOMIC_RELEASE);
     if (args[1] != 0L) {
       uc->uc_mcontext.sp = (uint64_t)args[1];
@@ -413,11 +410,11 @@ long rt_handle_clone(struct ayana_thread_slot *slot, ucontext_t *uc, const long 
 }
 
 static __attribute__((noinline))
-void rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
-                                 struct ayana_sig_table *tbl,
-                                 ucontext_t *uc,
-                                 long nr, long ret, long arg0,
-                                 unsigned long site, uint64_t stub_addr) {
+int rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
+                                struct ayana_sig_table *tbl,
+                                ucontext_t *uc,
+                                long nr, long ret, long arg0,
+                                unsigned long site, uint64_t stub_addr) {
   struct ayana_thread *t = &slot->thread;
   while (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
     struct ayana_deferred_sig def;
@@ -429,10 +426,11 @@ void rt_deliver_deferred_on_exit(struct ayana_thread_slot *slot,
     }
     int dr = ayana_sig_deliver_aarch64(t, tbl, &slot->sig, slot, def.sig,
                                        &def.info, uc, stub_addr, NR_RT_SIGACTION);
-    if (dr == 1) break;
+    if (dr == 1) return 1;
     if (dr == -2) rt_die_signal(AYANA_SIGSEGV);
     if (dr < 0) rt_die_signal(def.sig);
   }
+  return 0;
 }
 
 /* C body of SIGSYS handler on the thread's 128 KB signal/runtime stack. */
@@ -527,24 +525,31 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   uc->uc_mcontext.regs[0] = (uint64_t)ret;
 
   /* Mask async signals before leaving in_runtime when the program catches any
-   * signal (or has deferred work) so no trampoline can fire while sp is still on
-   * our 128 KB runtime stack. Kernel rt_sigreturn atomically switches sp/pc back
-   * to program space and restores uc->uc_sigmask. */
+   * signal (or has deferred work / saved sigsuspend mask) so no trampoline can
+   * fire while sp is still on our 128 KB runtime stack. Kernel rt_sigreturn
+   * atomically switches sp/pc back to program space and restores uc->uc_sigmask. */
   if ((t->pub_state && __atomic_load_n(&t->pub_state->sig_caught, __ATOMIC_ACQUIRE) != 0ULL) ||
-      __atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
+      __atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL ||
+      slot->sig.has_saved_mask != 0u) {
     uint64_t blk_async = ~AYANA_SIG_PROTECTED_MASK;
     ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_SETMASK, (long)(uintptr_t)&blk_async, 0, 8, 0, 0);
   }
 
-  /* Sync real kernel mask on SIGSYS return so rt_sigreturn honours
-   * rt_sigprocmask updates instead of restoring the pre-syscall uc_sigmask. */
-  uint64_t real_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
-  ayana_memcpy(&uc->uc_sigmask, &real_mask, sizeof(real_mask));
-
-  /* 3. Single-load exit work check for deferred asynchronous signals (4.4, B27). */
+  /* 3. Single-load exit work check for deferred asynchronous signals (4.4, B27).
+   * Check before restoring any saved rt_sigsuspend mask so signals unblocked only
+   * by the suspend mask are popped and delivered with the prior mask saved in
+   * their signal frame (exact Linux TIF_RESTORE_SIGMASK semantics). */
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
+  int entered_handler = 0;
   if (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
-    rt_deliver_deferred_on_exit(slot, tbl, uc, nr, ret, args[0], site, stub_addr);
+    entered_handler = rt_deliver_deferred_on_exit(slot, tbl, uc, nr, ret, args[0], site, stub_addr);
+  }
+  if (!entered_handler) {
+    if (slot->sig.has_saved_mask != 0u) {
+      ayana_sig_finish_saved_mask(t, &slot->sig);
+    }
+    uint64_t real_mask = slot->sig.virt_mask & ~AYANA_SIG_PROTECTED_MASK;
+    ayana_memcpy(&uc->uc_sigmask, &real_mask, sizeof(real_mask));
   }
 }
 

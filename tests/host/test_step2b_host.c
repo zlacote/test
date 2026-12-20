@@ -332,12 +332,56 @@ static void test_signals(void) {
         ayana_sig_deliver_aarch64(&t, &tbl, &ts, fake_slot, AYANA_SIGTERM,
                                   &si, kuc, 0x7f00003000ULL, 134) == -1);
 
-  /* 8. rt_sigsuspend strips protected signals (SIGSYS|SIGSEGV|SIGBUS). */
+  /* 8. rt_sigsuspend POSIX virt_mask swap, deferred delivery, and saved-mask restore. */
+  uint64_t blk_usr1 = ayana_sig_bit(AYANA_SIGUSR1);
+  ayana_sig_rt_sigprocmask(&t, &ts, AYANA_SIG_SETMASK, &blk_usr1, NULL, 8, 135);
   uint64_t sus_in = ~0ULL;
   g_last_suspend_mask = ~0ULL;
-  check("sigsuspend: strips protected & uncatchable signals",
-        ayana_sig_rt_sigsuspend(&t, &sus_in, 8, 133) == 0 &&
-        (g_last_suspend_mask & (AYANA_SIG_PROTECTED_MASK | AYANA_SIG_UNCATCHABLE_MASK)) == 0ULL);
+  check("sigsuspend: strips protected & saves prior virt_mask",
+        ayana_sig_rt_sigsuspend(&t, &ts, &sus_in, 8, 133) == 0 &&
+        (g_last_suspend_mask & (AYANA_SIG_PROTECTED_MASK | AYANA_SIG_UNCATCHABLE_MASK)) == 0ULL &&
+        ts.has_saved_mask == 1u && ts.saved_virt_mask == blk_usr1);
+  check("sigsuspend: finish_saved_mask restores original virt_mask when no handler runs",
+        ayana_sig_finish_saved_mask(&t, &ts) == 1 &&
+        ts.has_saved_mask == 0u && ts.virt_mask == blk_usr1);
+
+  /* Signal blocked in virt_mask, unblocked ONLY by sigsuspend mask (0):
+   * push deferred SIGUSR1 -> sigsuspend returns -EINTR immediately, pops SIGUSR1,
+   * delivers frame whose saved uc_sigmask restores blk_usr1 on return! */
+  ayana_sig_defer_push(&ts, &hdr, AYANA_SIGUSR1, &si);
+  uint64_t sus_unblock = 0ULL;
+  check("sigsuspend: already-deferred unblocked signal returns -EINTR with temp virt_mask",
+        ayana_sig_rt_sigsuspend(&t, &ts, &sus_unblock, 8, 133) == -EINTR &&
+        ts.virt_mask == 0ULL && ts.has_saved_mask == 1u && ts.saved_virt_mask == blk_usr1);
+  struct ayana_deferred_sig spop;
+  check("sigsuspend: deferred SIGUSR1 is now unblocked and popped",
+        ayana_sig_defer_pop_unblocked(&ts, &hdr, &spop) == 1 && spop.sig == AYANA_SIGUSR1);
+  memset(kuc, 0, sizeof(kuc));
+  memcpy(kuc + AYANA_AARCH64_UC_SP_OFF, &prog_sp, 8);
+  memcpy(kuc + AYANA_AARCH64_UC_PC_OFF, &prog_pc, 8);
+  int sdr = ayana_sig_deliver_aarch64(&t, &tbl, &ts, fake_slot, spop.sig, &spop.info,
+                                      kuc, 0x7f00003000ULL, 134);
+  uint64_t sus_frame_sp = 0, frame_saved_mask = 0;
+  memcpy(&sus_frame_sp, kuc + AYANA_AARCH64_UC_SP_OFF, 8);
+  if (sus_frame_sp != 0) {
+    memcpy(&frame_saved_mask,
+           (const void *)(uintptr_t)(sus_frame_sp + 128u + AYANA_AARCH64_UC_SIGMASK_OFF), 8);
+  }
+  check("sigsuspend: delivered frame restores pre-suspend virt_mask & clears has_saved_mask",
+        sdr == 1 && frame_saved_mask == blk_usr1 && ts.has_saved_mask == 0u);
+  ayana_sig_rt_sigprocmask(&t, &ts, AYANA_SIG_SETMASK, &empty, NULL, 8, 135);
+
+  /* 8b. Host unit test for runtime-window deferred delivery predicate (ayana_sig_should_defer). */
+  ts.in_runtime = 1u;
+  check("should_defer: in_runtime=1 -> defer",
+        ayana_sig_should_defer(&t, &ts, prog_pc, prog_sp) == 1);
+  ts.in_runtime = 0u;
+  check("should_defer: pc in runtime window -> defer",
+        ayana_sig_should_defer(&t, &ts, AYANA_WINDOW_BASE_64 + 0x100ULL, prog_sp) == 1);
+  check("should_defer: sp on runtime 128KB stack -> defer",
+        ayana_sig_should_defer(&t, &ts, prog_pc, AYANA_STACK_POOL_ADDR_64 + 0x10000ULL) == 1);
+  check("should_defer: program pc & sp -> deliver (0)",
+        ayana_sig_should_defer(&t, &ts, prog_pc, prog_sp) == 0);
 
   /* 9. vfork child rt_sigaction returns old_act without mutating parent sig_table. */
   struct ayana_thread vf = t;

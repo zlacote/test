@@ -49,6 +49,7 @@
 
 #define NR_LSETXATTR      6
 #define NR_FSETXATTR      7
+#define NR_GETXATTR       8
 #define NR_LGETXATTR      9
 #define NR_FGETXATTR      10
 #define NR_GETCWD         17
@@ -160,11 +161,13 @@
 #define E_ACCES     13
 #define E_FAULT     14
 #define E_BUSY      16
+#define E_NOTDIR    20
 #define E_ISDIR     21
 #define E_INVAL     22
 #define E_MFILE     24
 #define E_ROFS      30
 #define E_RANGE     34
+#define E_NAMETOOLONG 36
 #define E_NOSYS     38
 #define E_LOOP      40
 #define E_OPNOTSUPP 95
@@ -1611,8 +1614,13 @@ long handle_path_meta_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     if (sr < 0) return sr;
     uint32_t want = (uint32_t)args[2] & 7u;
     if (want == 0u) return 0; /* F_OK */
+    uint32_t pre_mode = 0u;
+    ayana_memcpy(&pre_mode, st + STAT_MODE_OFF, 4u);
+    uint32_t ftype = pre_mode & 0170000u;
     struct ayana_xattr_meta meta;
-    int has_m = (!is_shared_storage) ? ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta) : 0;
+    int has_m = (!is_shared_storage && (ftype == 0100000u || ftype == 0040000u))
+                    ? ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta)
+                    : 0;
     ayana_stat_patch_aarch64(st, ctx->creds.real_uid, ctx->creds.real_gid,
                              has_m ? &meta : NULL, is_shared_storage);
     uint32_t fuid = 0u, fgid = 0u, fmode = 0u;
@@ -1625,6 +1633,111 @@ long handle_path_meta_ops(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   return -E_NOSYS;
 }
 
+static void fmt_fd_proc_path(long fd, char out[32]) {
+  ayana_memcpy(out, "/proc/self/fd/", 14u);
+  char d[16];
+  int dt = 0;
+  uint64_t uv = (uint64_t)fd;
+  do { d[dt++] = (char)('0' + (uv % 10u)); uv /= 10u; } while (uv > 0u && dt < 15);
+  int p = 14;
+  while (dt > 0) out[p++] = d[--dt];
+  out[p] = '\0';
+}
+
+/* Fast O_PATH RESOLVE_IN_ROOT path for newfstatat/statx/faccessat on rootfs:
+ * eliminates parent openat2 + readlinkat(/proc/self/fd) + second kernel path walk,
+ * returns -ENOENT in 1 syscall, and skips getxattr completely on symlinks/FIFOs.
+ * Sets *out_handled = 1 if answered (success or definitive errno). */
+static __attribute__((noinline))
+long try_stat_or_access_opath(struct ayana_thread *t, struct ayana_min_ctx *ctx,
+                              long nr, const struct ayana_mount_match *m,
+                              int nofollow, struct ayana_mount_scratch *sc,
+                              const long args[6], int *out_handled) {
+  *out_handled = 0;
+  long ofd = ayana_mount_open_opath(&ctx->mount, m, nofollow, sc, t->ops->gate, &g_mnt_nrs);
+  if (ofd < 0) {
+    if (ofd == -E_NOENT || ofd == -E_NOTDIR || ofd == -E_LOOP || ofd == -E_NAMETOOLONG) {
+      *out_handled = 1;
+      return ofd;
+    }
+    return 0; /* tripwire -EACCES, -EXDEV, -ENOSYS -> fall back cleanly */
+  }
+
+  *out_handled = 1;
+  int is_ss = (m->flags & AYANA_MNT_F_SHARED_STORAGE) ? 1 : 0;
+
+  if (nr == NR_FACCESSAT || nr == NR_FACCESSAT2) {
+    uint32_t want = (uint32_t)args[2] & 7u;
+    if (want == 0u) {
+      t->ops->gate(NR_CLOSE, ofd, 0, 0, 0, 0, 0);
+      return 0; /* F_OK */
+    }
+    uint8_t *st = (uint8_t *)sc->cwd;
+    long sr = t->ops->gate(NR_FSTAT, ofd, (long)(uintptr_t)st, 0, 0, 0, 0);
+    if (sr < 0) { t->ops->gate(NR_CLOSE, ofd, 0, 0, 0, 0, 0); return sr; }
+    uint32_t fmode = 0u;
+    ayana_memcpy(&fmode, st + STAT_MODE_OFF, 4u);
+    uint32_t ftype = fmode & 0170000u;
+    struct ayana_xattr_meta meta;
+    int has_m = 0;
+    if (!is_ss && (ftype == 0100000u || ftype == 0040000u)) {
+      char fdp[32];
+      fmt_fd_proc_path(ofd, fdp);
+      has_m = ayana_meta_get_path(t->ops->gate, NR_GETXATTR, fdp, &meta);
+    }
+    t->ops->gate(NR_CLOSE, ofd, 0, 0, 0, 0, 0);
+    ayana_stat_patch_aarch64(st, ctx->creds.real_uid, ctx->creds.real_gid,
+                             has_m ? &meta : NULL, is_ss);
+    uint32_t fuid = 0u, fgid = 0u;
+    ayana_memcpy(&fuid, st + STAT_UID_OFF, 4u);
+    ayana_memcpy(&fgid, st + STAT_GID_OFF, 4u);
+    ayana_memcpy(&fmode, st + STAT_MODE_OFF, 4u);
+    return ayana_dac_check(&ctx->creds, fuid, fgid, fmode, want);
+  }
+
+  if (nr == NR_NEWFSTATAT) {
+    uint8_t *st = (uint8_t *)sc->cwd;
+    long r = t->ops->gate(NR_FSTAT, ofd, (long)(uintptr_t)st, 0, 0, 0, 0);
+    if (r < 0) { t->ops->gate(NR_CLOSE, ofd, 0, 0, 0, 0, 0); return r; }
+    uint32_t fmode = 0u;
+    ayana_memcpy(&fmode, st + STAT_MODE_OFF, 4u);
+    uint32_t ftype = fmode & 0170000u;
+    struct ayana_xattr_meta meta;
+    int has_m = 0;
+    if (!is_ss && (ftype == 0100000u || ftype == 0040000u)) {
+      char fdp[32];
+      fmt_fd_proc_path(ofd, fdp);
+      has_m = ayana_meta_get_path(t->ops->gate, NR_GETXATTR, fdp, &meta);
+    }
+    t->ops->gate(NR_CLOSE, ofd, 0, 0, 0, 0, 0);
+    ayana_stat_patch_aarch64(st, ctx->creds.real_uid, ctx->creds.real_gid,
+                             has_m ? &meta : NULL, is_ss);
+    long cr = t->ops->copy_to_user((void *)(uintptr_t)args[2], st, STAT_SIZE_BYTES);
+    return cr < 0 ? cr : 0;
+  }
+
+  /* NR_STATX */
+  uint8_t *sx = (uint8_t *)sc->cwd;
+  long r = t->ops->gate(NR_STATX, ofd, (long)(uintptr_t)"",
+                        args[2] | AT_EMPTY_PATH_BIT, args[3], (long)(uintptr_t)sx, 0);
+  if (r < 0) { t->ops->gate(NR_CLOSE, ofd, 0, 0, 0, 0, 0); return r; }
+  uint16_t smode = 0u;
+  ayana_memcpy(&smode, sx + 0x1cu, 2u); /* stx_mode offset 28 */
+  uint32_t ftype = (uint32_t)smode & 0170000u;
+  struct ayana_xattr_meta meta;
+  int has_m = 0;
+  if (!is_ss && (ftype == 0100000u || ftype == 0040000u)) {
+    char fdp[32];
+    fmt_fd_proc_path(ofd, fdp);
+    has_m = ayana_meta_get_path(t->ops->gate, NR_GETXATTR, fdp, &meta);
+  }
+  t->ops->gate(NR_CLOSE, ofd, 0, 0, 0, 0, 0);
+  ayana_statx_patch(sx, ctx->creds.real_uid, ctx->creds.real_gid,
+                    has_m ? &meta : NULL, is_ss);
+  long cr = t->ops->copy_to_user((void *)(uintptr_t)args[4], sx, STATX_SIZE_BYTES);
+  return cr < 0 ? cr : 0;
+}
+
 static __attribute__((noinline))
 long handle_stat_path(struct ayana_thread *t, struct ayana_min_ctx *ctx,
                       long nr, const char *real_p, int is_shared_storage,
@@ -1634,8 +1747,13 @@ long handle_stat_path(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     long r = t->ops->gate(NR_NEWFSTATAT, AT_FDCWD_VAL, (long)(uintptr_t)real_p,
                           (long)(uintptr_t)st, args[3], 0, 0);
     if (r < 0) return r;
+    uint32_t pre_mode = 0u;
+    ayana_memcpy(&pre_mode, st + STAT_MODE_OFF, 4u);
+    uint32_t ftype = pre_mode & 0170000u;
     struct ayana_xattr_meta meta;
-    int has_m = (!is_shared_storage) ? ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta) : 0;
+    int has_m = (!is_shared_storage && (ftype == 0100000u || ftype == 0040000u))
+                    ? ayana_meta_get_path(t->ops->gate, NR_LGETXATTR, real_p, &meta)
+                    : 0;
     ayana_stat_patch_aarch64(st, ctx->creds.real_uid, ctx->creds.real_gid,
                              has_m ? &meta : NULL, is_shared_storage);
     long cr = t->ops->copy_to_user((void *)(uintptr_t)args[2], st, STAT_SIZE_BYTES);
@@ -1929,6 +2047,17 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
           nf = 1;
         }
       }
+      if (i == 0 && (nr == NR_NEWFSTATAT || nr == NR_STATX ||
+                     nr == NR_FACCESSAT || nr == NR_FACCESSAT2) &&
+          m[0].kind == AYANA_MNT_DIR && m[0].is_root && m[0].dir_fd >= 0 &&
+          !ctx->mount.has_runtime_mounts) {
+        int handled = 0;
+        long fr = try_stat_or_access_opath(t, ctx, nr, &m[0], nf, cur, args, &handled);
+        if (handled) {
+          ayana_arena_free(ar, sc, sizeof(*sc));
+          return fr;
+        }
+      }
       int rrc = ayana_mount_refine_real(&ctx->mount, &m[i], nf, cur, t->ops->gate, &g_mnt_nrs);
       if (rrc < 0) {
         if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
@@ -2209,7 +2338,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
                                     ctx->sig_trampoline_addr, NR_RT_SIGACTION);
     }
     if (nr == NR_RT_SIGSUSPEND) {
-      return ayana_sig_rt_sigsuspend(t, (const void *)(uintptr_t)args[0],
+      return ayana_sig_rt_sigsuspend(t, ts, (const void *)(uintptr_t)args[0],
                                      (uint64_t)args[1], NR_RT_SIGSUSPEND);
     }
     if (nr == NR_RT_SIGPROCMASK) {

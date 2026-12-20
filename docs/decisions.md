@@ -1421,6 +1421,17 @@ opens Ayana.
 **G11. (Superseded.)** Publishing patched glibc sources was needed only
 for the rebuilt libc (B3, rejected); no library is rebuilt or distributed.
 
+**B28. Signal disposition calls inside a vfork child [4.4, 4.5].** A vfork
+child shares the parent address space (and therefore the runtime signal
+disposition table) until exec or exit. When a vfork child calls
+`rt_sigaction`, the engine returns the parent's prior disposition without
+mutating the shared table, forwards `SIG_DFL`/`SIG_IGN` to the child's
+kernel sighand table (needed for `posix_spawn` / shell reset before exec),
+and treats installing a caught handler as a no-op (leaving default action
+in the kernel until exec). Installing a caught handler in a vfork child
+without mutating the parent is undefined in POSIX and never occurs on the
+exec path.
+
 --------------------------------------------------------------------------
 ## H. Open
 

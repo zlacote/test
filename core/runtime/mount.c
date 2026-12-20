@@ -619,6 +619,28 @@ int ayana_mount_refine_real(const struct ayana_mount_table *mt,
   return 1;
 }
 
+long ayana_mount_open_opath(const struct ayana_mount_table *mt,
+                            const struct ayana_mount_match *m,
+                            int nofollow,
+                            const struct ayana_mount_scratch *sc,
+                            ayana_gate_fn gate,
+                            const struct ayana_mount_syscalls *nrs) {
+  if (!mt || !mt->active_ns || !m || !sc || !gate || !nrs) return -E_NOSYS;
+  if (m->kind != AYANA_MNT_DIR || !m->is_root || m->dir_fd < 0 ||
+      mt->has_runtime_mounts || nrs->nr_openat2 <= 0) {
+    return -E_NOSYS;
+  }
+  const char *rel = sc->virt;
+  while (*rel == '/') rel++;
+  if (*rel == '\0') rel = ".";
+  struct ayana_open_how how;
+  how.flags = O_PATH_V | O_CLOEXEC_V | (nofollow ? O_NOFOLLOW_V : 0ULL);
+  how.mode = 0ULL;
+  how.resolve = AYANA_RESOLVE_IN_ROOT;
+  return gate(nrs->nr_openat2, (long)m->dir_fd, (long)(uintptr_t)rel,
+              (long)(uintptr_t)&how, (long)sizeof(how), 0, 0);
+}
+
 long ayana_mount_open(const struct ayana_mount_table *mt,
                       long dirfd,
                       const char *raw_path,

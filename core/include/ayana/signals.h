@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include "ayana/abi.h"
 #include "ayana/engine.h"
+#include "ayana/util.h"
 
 #define AYANA_NSIG 64u
 
@@ -142,6 +143,9 @@ struct ayana_thread_sig_state {
   uint32_t deferred_tail;
   uint32_t deferred_count;
   struct ayana_deferred_sig deferred[AYANA_DEFERRED_CAP];
+  uint64_t saved_virt_mask;
+  uint32_t has_saved_mask;
+  uint32_t pad_sig;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -186,11 +190,32 @@ long ayana_sig_rt_sigpending(struct ayana_thread *t,
                              uint64_t sigsetsize,
                              long nr_rt_sigpending);
 
-/* Virtual rt_sigsuspend(mask, sigsetsize): strips protected signals before kernel call. */
+/* Virtual rt_sigsuspend(mask, sigsetsize): temporarily replaces ts->virt_mask
+ * (saving the prior mask in ts->saved_virt_mask, matching Linux TIF_RESTORE_SIGMASK)
+ * and strips protected signals before calling the kernel. */
 long ayana_sig_rt_sigsuspend(struct ayana_thread *t,
+                             struct ayana_thread_sig_state *ts,
                              const void *user_set,
                              uint64_t sigsetsize,
                              long nr_rt_sigsuspend);
+
+/* Restore ts->saved_virt_mask if a saved mask is still pending after syscall exit
+ * without entering a signal handler. Returns 1 if restored, 0 otherwise. */
+int ayana_sig_finish_saved_mask(struct ayana_thread *t,
+                                struct ayana_thread_sig_state *ts);
+
+/* True if an asynchronous signal arriving at (uc_pc, uc_sp) must be deferred
+ * because the thread is executing inside the runtime or on its runtime stack. */
+static inline int ayana_sig_should_defer(const struct ayana_thread *t,
+                                         const struct ayana_thread_sig_state *ts,
+                                         uint64_t uc_pc,
+                                         uint64_t uc_sp) {
+  if (!t || !ts) return 0;
+  if (__atomic_load_n(&ts->in_runtime, __ATOMIC_ACQUIRE) != 0u) return 1;
+  if (ayana_overlaps_window(uc_pc, 4u, t->window_base, t->window_size)) return 1;
+  if (ayana_overlaps_window(uc_sp, 16u, t->window_base, t->window_size)) return 1;
+  return 0;
+}
 
 /* Sync kernel-inherited SIG_IGN dispositions into virtual sig_table after execve. */
 void ayana_sig_sync_inherited_ign(struct ayana_thread *t,

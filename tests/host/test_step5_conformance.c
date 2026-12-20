@@ -68,6 +68,7 @@ static long aarch64_to_host_gate(long nr, long a0, long a1, long a2, long a3, lo
   switch (nr) {
     case 6:   h = __NR_lsetxattr; break;
     case 7:   h = __NR_fsetxattr; break;
+    case 8:   h = __NR_getxattr; break;
     case 9:   h = __NR_lgetxattr; break;
     case 10:  h = __NR_fgetxattr; break;
     case 17:  h = __NR_getcwd; break;
@@ -101,6 +102,7 @@ static long aarch64_to_host_gate(long nr, long a0, long a1, long a2, long a3, lo
     case 178: h = __NR_gettid; break;
     case 215: h = __NR_munmap; break;
     case 222: h = __NR_mmap; break;
+    case 291: h = __NR_statx; break;
     case 436: h = __NR_close_range; break;
     case 437: h = __NR_openat2; break;
     default: return -ENOSYS;
@@ -304,6 +306,18 @@ int main(void) {
     long a_st_sym[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/link_host", (long)(uintptr_t)stbuf, 0, 0, 0 };
     check("fs: newfstatat follows abs symlink inside rootfs via O_PATH",
           ayana_engine_syscall(&t, 79, a_st_sym, 0) == 0);
+    long a_st_miss[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/no_such_opath_file", (long)(uintptr_t)stbuf, 0, 0, 0 };
+    check("fs: O_PATH fast newfstatat missing file -> -ENOENT",
+          ayana_engine_syscall(&t, 79, a_st_miss, 0) == -ENOENT);
+    long a_brk_mk[6] = { (long)(uintptr_t)"/no/such/target", AT_FDCWD, (long)(uintptr_t)"/tmp/brk_sym", 0, 0, 0 };
+    long a_brk_ls[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/brk_sym", (long)(uintptr_t)stbuf, AT_SYMLINK_NOFOLLOW, 0, 0 };
+    long a_brk_st[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/brk_sym", (long)(uintptr_t)stbuf, 0, 0, 0 };
+    long a_brk_rm[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/brk_sym", 0, 0, 0, 0 };
+    check("fs: O_PATH broken symlink lstat==0 and stat==-ENOENT",
+          ayana_engine_syscall(&t, 36, a_brk_mk, 0) == 0 &&
+          ayana_engine_syscall(&t, 79, a_brk_ls, 0) == 0 &&
+          ayana_engine_syscall(&t, 79, a_brk_st, 0) == -ENOENT &&
+          ayana_engine_syscall(&t, 35, a_brk_rm, 0) == 0);
     long a_lchown_sym[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/link_host", 0, 0, AT_SYMLINK_NOFOLLOW, 0 };
     check("fs: lchown (fchownat AT_SYMLINK_NOFOLLOW) on symlink succeeds (dpkg parity)",
           ayana_engine_syscall(&t, 54, a_lchown_sym, 0) == 0);

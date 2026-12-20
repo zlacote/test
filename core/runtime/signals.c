@@ -7,6 +7,7 @@
 #include "ayana/util.h"
 
 #define E_PERM  1
+#define E_INTR  4
 #define E_NOMEM 12
 #define E_FAULT 14
 #define E_INVAL 22
@@ -200,15 +201,42 @@ long ayana_sig_rt_sigpending(struct ayana_thread *t,
 }
 
 long ayana_sig_rt_sigsuspend(struct ayana_thread *t,
+                             struct ayana_thread_sig_state *ts,
                              const void *user_set,
                              uint64_t sigsetsize,
                              long nr_rt_sigsuspend) {
-  if (!t || !t->ops || !t->ops->gate || sigsetsize != 8ULL) return -E_INVAL;
+  if (!t || !ts || !t->ops || !t->ops->gate || sigsetsize != 8ULL) return -E_INVAL;
   uint64_t mask = 0ULL;
   long cr = t->ops->copy_from_user(&mask, user_set, sizeof(mask));
   if (cr < 0) return cr;
-  mask &= ~(AYANA_SIG_PROTECTED_MASK | AYANA_SIG_UNCATCHABLE_MASK);
-  return t->ops->gate(nr_rt_sigsuspend, (long)(uintptr_t)&mask, 8, 0, 0, 0, 0);
+
+  uint64_t temp_virt = mask & ~AYANA_SIG_UNCATCHABLE_MASK;
+  ts->saved_virt_mask = ts->virt_mask;
+  ts->has_saved_mask = 1u;
+  ts->virt_mask = temp_virt;
+  sync_pub_signals(t, NULL, ts);
+
+  /* If a previously deferred signal is already unblocked under temp_virt,
+   * wake immediately with -EINTR so the exit path delivers it without hanging. */
+  for (uint32_t i = 0; i < ts->deferred_count; i++) {
+    uint32_t idx = (ts->deferred_head + i) % AYANA_DEFERRED_CAP;
+    if ((temp_virt & ayana_sig_bit(ts->deferred[idx].sig)) == 0ULL) {
+      return -E_INTR;
+    }
+  }
+
+  uint64_t real_mask = temp_virt & ~AYANA_SIG_PROTECTED_MASK;
+  return t->ops->gate(nr_rt_sigsuspend, (long)(uintptr_t)&real_mask, 8, 0, 0, 0, 0);
+}
+
+int ayana_sig_finish_saved_mask(struct ayana_thread *t,
+                                struct ayana_thread_sig_state *ts) {
+  if (!ts || !ts->has_saved_mask) return 0;
+  ts->virt_mask = ts->saved_virt_mask;
+  ts->saved_virt_mask = 0ULL;
+  ts->has_saved_mask = 0u;
+  sync_pub_signals(t, NULL, ts);
+  return 1;
 }
 
 void ayana_sig_sync_inherited_ign(struct ayana_thread *t,
@@ -423,9 +451,13 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
                            &virt_ss, sizeof(virt_ss)) < 0) {
     return -2;
   }
-  uint64_t old_virt_mask = ts->virt_mask;
+  uint64_t cur_virt_mask = ts->virt_mask;
+  /* When delivering on exit from rt_sigsuspend, Linux saves the pre-suspend
+   * mask (saved_sigmask) in the signal frame so rt_sigreturn restores it, while
+   * computing the handler's active mask from the suspend mask (cur_virt_mask). */
+  uint64_t frame_virt_mask = ts->has_saved_mask ? ts->saved_virt_mask : cur_virt_mask;
   if (t->ops->copy_to_user((void *)(uintptr_t)(uc_addr + AYANA_AARCH64_UC_SIGMASK_OFF),
-                           &old_virt_mask, sizeof(old_virt_mask)) < 0) {
+                           &frame_virt_mask, sizeof(frame_virt_mask)) < 0) {
     return -2;
   }
 
@@ -436,13 +468,15 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
     return -2;
   }
 
-  /* Update virtual signal mask for handler execution. */
-  uint64_t new_virt_mask = old_virt_mask | act.mask;
+  /* Update virtual signal mask for handler execution and consume any saved mask. */
+  uint64_t new_virt_mask = cur_virt_mask | act.mask;
   if ((act.flags & AYANA_SA_NODEFER) == 0ULL) {
     new_virt_mask |= ayana_sig_bit(sig);
   }
   new_virt_mask &= ~AYANA_SIG_UNCATCHABLE_MASK;
   ts->virt_mask = new_virt_mask;
+  ts->has_saved_mask = 0u;
+  ts->saved_virt_mask = 0ULL;
   sync_pub_signals(t, NULL, ts);
 
   /* Rewrite kernel_uc in place so returning from our signal handler completely

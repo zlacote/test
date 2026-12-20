@@ -16,11 +16,11 @@ work. Read it first, then the two design documents.
 - **Design: complete (v7).** Seven outside review rounds and device probes
   A-S on the reference phone. Further paper reviews now find only edge
   cases; the next step is code.
-- **Implementation: not started.** `launcher/` is a throwaway prototype
+- **Implementation: milestone 1 complete (steps 1-5 verified on Galaxy S23).** `core/` (freestanding fixed-address runtime `libayanart.so` + syscall/BPF generator) and `keeper/` (`libayanakeeper.so`) pass all host, CI differential conformance, and on-device checks, running unmodified Debian 13 (`apt-get`, `dpkg`, `python3`, `gcc`, `git`) at trap cost.
   that proved the idea (it ran Debian 13 with apt, dpkg, git, python under
   a SIGSYS handler); `probe/`, `android/` and `tests/` are the test
   harness. None of it is the product.
-- **Next: milestone 1, step 1** (section "Next step" below).
+- **Next: milestone 2, step 6** (Android bridge and engine foreground services, onboarding, session restore, DNS proxy, storage, memory pressure, wake lock, image manager).
 
 ## Reading order
 

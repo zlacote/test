@@ -148,6 +148,16 @@ int ayana_mount_refine_real(const struct ayana_mount_table *mt,
                             ayana_gate_fn gate,
                             const struct ayana_mount_syscalls *nrs);
 
+/* Fast kernel RESOLVE_IN_ROOT O_PATH open inside root_fd (no readlinkat).
+ * Returns >= 0 O_PATH fd, negative kernel errno (-ENOENT, -ENOTDIR, -ELOOP,
+ * -EACCES tripwire, ...), or -ENOSYS if ineligible (e.g. runtime mounts). */
+long ayana_mount_open_opath(const struct ayana_mount_table *mt,
+                            const struct ayana_mount_match *m,
+                            int nofollow,
+                            const struct ayana_mount_scratch *sc,
+                            ayana_gate_fn gate,
+                            const struct ayana_mount_syscalls *nrs);
+
 long ayana_mount_open(const struct ayana_mount_table *mt,
                       long dirfd,
                       const char *raw_path,
