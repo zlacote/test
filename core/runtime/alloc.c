@@ -1,5 +1,8 @@
 /*
  * Freestanding engine allocator (section 5, decision G15).
+ *
+ * Uses segregated power-of-two size classes (32 B .. 4096 B) backed by
+ * 64 KB slabs carved atomically from the runtime window's arena region.
  */
 #include "ayana/alloc.h"
 #include "ayana/util.h"
@@ -7,7 +10,10 @@
 static inline uint32_t size_to_class(size_t size, size_t *out_block) {
   size_t blk = 1u << AYANA_ALLOC_MIN_SHIFT;
   for (uint32_t c = 0; c < AYANA_ALLOC_CLASSES; c++) {
-    if (size <= blk) { if (out_block) *out_block = blk; return c; }
+    if (size <= blk) {
+      if (out_block) *out_block = blk;
+      return c;
+    }
     blk <<= 1;
   }
   if (out_block) *out_block = 0u;
@@ -29,7 +35,8 @@ void *ayana_alloc_pool_carve(struct ayana_alloc_pool *pool, uint64_t bytes) {
   for (;;) {
     if (cur > pool->size || aligned > pool->size - cur) return NULL;
     uint64_t next = cur + aligned;
-    if (__atomic_compare_exchange_n(&pool->bump, &cur, next, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+    if (__atomic_compare_exchange_n(&pool->bump, &cur, next, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
       return pool->base + cur;
     }
   }
@@ -68,6 +75,7 @@ void *ayana_arena_alloc(struct ayana_arena *a, size_t size) {
     a->bytes_live += blk;
     return p;
   }
+  /* Large allocation (> 4096 B): carve directly from pool. */
   void *p = ayana_alloc_pool_carve(a->pool, (uint64_t)size);
   if (p) a->bytes_live += ayana_align_up((uint64_t)size, 16ULL);
   return p;
@@ -145,6 +153,8 @@ void ayana_cache_post_fork(struct ayana_cache_arena *ca, uint32_t child_tid) {
   uint32_t held = __atomic_load_n(&ca->lock, __ATOMIC_RELAXED);
   uint32_t owner = __atomic_load_n(&ca->owner_tid, __ATOMIC_RELAXED);
   if (held != 0u && owner != child_tid) {
+    /* A vanished thread held the cache lock during fork(); drop the cache
+     * arena as a whole (it holds only rebuildable caches, decision G15). */
     ayana_arena_reset(&ca->arena);
     ca->dropped_count++;
   }

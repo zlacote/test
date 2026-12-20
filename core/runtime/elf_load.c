@@ -77,7 +77,9 @@ static long pread_exact(int fd, void *buf, uint64_t len, uint64_t off,
   return 0;
 }
 
-static inline int is_mmap_err(long r) { return (r < 0 && r >= -4095L); }
+static inline int is_mmap_err(long r) {
+  return (r < 0 && r >= -4095L);
+}
 
 long ayana_elf_load_fd(int fd,
                        uint64_t page_size,
@@ -102,6 +104,7 @@ long ayana_elf_load_fd(int fd,
     return -E_NOEXEC;
   }
 
+  /* Pass 1: find bounding span [lo, hi) of all PT_LOAD segments (no large stack array). */
   uint64_t mask = page_size - 1ULL;
   uint64_t lo = ~0ULL;
   uint64_t hi = 0ULL;
@@ -143,6 +146,7 @@ long ayana_elf_load_fd(int fd,
     fixed_flag = MAP_FIXED_NOREPLACE;
   }
 
+  /* Pass 2: map each PT_LOAD segment. */
   uint64_t phdr_addr = 0u;
   for (uint16_t i = 0; i < eh.e_phnum; i++) {
     struct elf64_phdr ph;
@@ -195,7 +199,9 @@ long ayana_elf_load_fd(int fd,
   return 0;
 
 fail:
-  if (reserved_dyn) gate(nrs->nr_munmap, (long)dyn_base, (long)span, 0, 0, 0, 0);
+  if (reserved_dyn) {
+    gate(nrs->nr_munmap, (long)dyn_base, (long)span, 0, 0, 0, 0);
+  }
   return r;
 }
 
@@ -213,6 +219,7 @@ void *ayana_elf_build_stack(void *stack_buf,
   uint64_t max_words = stack_cap / sizeof(uint64_t);
   if (max_words < 16u) return NULL;
 
+  /* Align start of vector to 16 bytes (aarch64/x86_64 ABI requirement). */
   uint64_t start = ayana_align_up((uint64_t)(uintptr_t)stack_buf, 16ULL);
   uint64_t end = (uint64_t)(uintptr_t)stack_buf + stack_cap;
   if (start >= end) return NULL;
@@ -222,12 +229,16 @@ void *ayana_elf_build_stack(void *stack_buf,
   uint64_t k = 0;
   if (k + (uint64_t)argc + 3u >= cap) return NULL;
   vec[k++] = (uint64_t)(uint32_t)argc;
-  for (int i = 0; i < argc; i++) vec[k++] = (uint64_t)(uintptr_t)argv[i];
+  for (int i = 0; i < argc; i++) {
+    vec[k++] = (uint64_t)(uintptr_t)argv[i];
+  }
   vec[k++] = 0u;
 
   if (envp) {
     for (uint64_t i = 0; envp[i] != NULL; i++) {
-      if (strip_ld_preload && ayana_strncmp(envp[i], "LD_PRELOAD=", 11u) == 0) continue;
+      if (strip_ld_preload && ayana_strncmp(envp[i], "LD_PRELOAD=", 11u) == 0) {
+        continue;
+      }
       if (k + 4u >= cap) return NULL;
       vec[k++] = (uint64_t)(uintptr_t)envp[i];
     }
@@ -240,7 +251,7 @@ void *ayana_elf_build_stack(void *stack_buf,
       uint64_t tag = orig_auxv[i];
       uint64_t val = orig_auxv[i + 1u];
       if (tag == AT_NULL) break;
-      if (tag == AT_PHDR)        { val = info->phdr; saw_phdr = 1; }
+      if (tag == AT_PHDR)   { val = info->phdr; saw_phdr = 1; }
       else if (tag == AT_PHNUM)  { val = info->phnum; saw_phnum = 1; }
       else if (tag == AT_PHENT)  { val = info->phent; saw_phent = 1; }
       else if (tag == AT_ENTRY)  { val = info->entry; saw_entry = 1; }
@@ -259,5 +270,6 @@ void *ayana_elf_build_stack(void *stack_buf,
   if (!saw_secure) { vec[k++] = AT_SECURE; vec[k++] = (uint64_t)(set_secure ? 1u : 0u); }
   vec[k++] = AT_NULL;
   vec[k++] = 0u;
+
   return (void *)vec;
 }

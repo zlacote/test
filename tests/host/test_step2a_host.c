@@ -1,5 +1,13 @@
 /*
- * Host unit tests for Milestone 1, Step 2a runtime core modules.
+ * Host unit tests for Milestone 1, Step 2a runtime core modules:
+ *   1. Guarded user memory copy (real SIGSEGV -> -EFAULT recovery on x86_64)
+ *   2. Nested SIGSEGV inside an SA_ONSTACK signal handler on ayana_stack_pool
+ *      (regression test ensuring on_sig_stack(sp) prevents frame clobbering)
+ *   3. Engine allocator (per-thread arena, reuse, cache lock + post-fork drop)
+ *   4. Lock-free stack pool (256 KB slots, O(1) slot_from_sp, PROT_NONE guards)
+ *   5. Virtual RLIMIT_NOFILE & reserved descriptor policy
+ *   6. Virtual brk emulation (grow, shrink, zero-on-regrow, window protection)
+ *   7. Freestanding ELF64 loader (synthetic ET_DYN loaded from memfd + stack)
  */
 #define _GNU_SOURCE
 #include <elf.h>
@@ -67,6 +75,7 @@ static void host_outer_sig_handler(int sig, siginfo_t *si, void *uctx_v) {
   struct ayana_thread_slot *found = ayana_stacks_from_sp(g_nested_sp, (uint64_t)(uintptr_t)&local_anchor);
   g_nested_slot_ok = (found == g_nested_expected_slot);
   char tmp[16];
+  /* Trigger nested SIGSEGV with SA_ONSTACK while already inside SA_ONSTACK handler. */
   g_nested_rc = ayana_uaccess_copy_from_user(tmp, NULL, sizeof(tmp));
   g_nested_hits++;
 }
@@ -96,6 +105,8 @@ static void test_uaccess_and_nested_altstack(void) {
   check("uaccess str PROT_NONE -> -EFAULT", ayana_uaccess_copy_str_from_user(dst, (const char *)no_access, 16) == -EFAULT);
   munmap(no_access, 4096);
 
+  /* Regression test: nested SIGSEGV inside an SA_ONSTACK handler on a 128 KB
+   * ayana_stack_pool slot must NOT overwrite the outer signal frame or loop. */
   size_t raw_sz = 4u << 20;
   void *raw = mmap(NULL, raw_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   uint64_t base = ayana_align_up((uint64_t)(uintptr_t)raw, AYANA_SLOT_STRIDE);
@@ -114,7 +125,9 @@ static void test_uaccess_and_nested_altstack(void) {
 
   g_nested_sp = &sp;
   g_nested_expected_slot = s0;
-  g_nested_hits = 0; g_nested_rc = 0; g_nested_slot_ok = 0;
+  g_nested_hits = 0;
+  g_nested_rc = 0;
+  g_nested_slot_ok = 0;
 
   struct sigaction sa_usr1;
   memset(&sa_usr1, 0, sizeof(sa_usr1));
@@ -130,6 +143,7 @@ static void test_uaccess_and_nested_altstack(void) {
   sigaction(SIGUSR1, &old_usr1, NULL);
   sigaltstack(&old_ss, NULL);
   munmap(raw, raw_sz);
+
   sigaction(SIGSEGV, &old_segv, NULL);
   sigaction(SIGBUS, &old_bus, NULL);
 }
@@ -165,11 +179,13 @@ static void test_alloc(void) {
   ayana_cache_free(&ca, 100, &lock_depth, c1, 128);
   check("cache free depth 0", lock_depth == 0);
 
-  ca.lock = 1u; ca.owner_tid = 200u;
+  ca.lock = 1u;
+  ca.owner_tid = 200u;
   ayana_cache_post_fork(&ca, 100u);
   check("cache post_fork dropped + unlocked", ca.lock == 0u && ca.dropped_count == 1u);
   void *c2 = ayana_cache_alloc(&ca, 100, &lock_depth, 64);
   check("cache usable after post_fork", c2 != NULL);
+
   munmap(mem, pool_sz);
 }
 
@@ -200,6 +216,7 @@ static void test_stacks(void) {
 
   ayana_stacks_post_fork(&sp, s0_again);
   check("post_fork s1 reclaimed", s1->in_use == 0u && s0_again->in_use == 1u);
+
   munmap(raw, raw_sz);
 }
 

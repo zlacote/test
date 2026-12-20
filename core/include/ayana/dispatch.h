@@ -1,5 +1,9 @@
 /*
  * Syscall metadata table types and per-process dispatch table routing.
+ *
+ * Every syscall's interception class, argument roles, outward translations,
+ * and routing rules are derived from one architecture table plus the
+ * per-device census bitmap (principle 7).
  */
 #ifndef AYANA_DISPATCH_H
 #define AYANA_DISPATCH_H
@@ -114,10 +118,14 @@ struct ayana_syscall_desc {
 
 extern const struct ayana_syscall_desc ayana_syscalls_aarch64[AYANA_MAX_SYSCALL_NR];
 
+/* Compute the base dispatch kind (ignoring AYANA_COND_PROG_FILTER).
+ * Any syscall marked in platform_blocked (nullable) always routes to ENGINE
+ * so the runtime never forwards a platform-killed syscall to the gate. */
 enum ayana_dispatch_kind ayana_dispatch_base_route(
     uint32_t nr, uint32_t cond_flags,
     const struct ayana_syscall_mask *platform_blocked);
 
+/* Compute the effective dispatch kind for syscall `nr`. */
 enum ayana_dispatch_kind ayana_dispatch_route(
     uint32_t nr, uint32_t cond_flags,
     const struct ayana_syscall_mask *platform_blocked);

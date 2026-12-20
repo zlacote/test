@@ -1,6 +1,8 @@
 /*
  * Program seccomp-BPF verifier, kernel-prefix wrapper, and runtime evaluator
  * (execution-model 4.2, decision B9).
+ *
+ * Built freestanding with zero libc and zero external symbols.
  */
 #include "ayana/prog_seccomp.h"
 #include "ayana/util.h"
@@ -8,7 +10,10 @@
 #define E_INVAL 22
 #define E_NOMEM 12
 
+/* Classic BPF instruction classes and fields (<linux/bpf_common.h>). */
 #define BPF_CLASS(code) ((code) & 0x07u)
+#define BPF_SIZE(code)  ((code) & 0x18u)
+#define BPF_MODE(code)  ((code) & 0xe0u)
 #define BPF_OP(code)    ((code) & 0xf0u)
 #define BPF_SRC(code)   ((code) & 0x08u)
 #define BPF_RVAL(code)  ((code) & 0x18u)
@@ -79,6 +84,8 @@ void ayana_prog_seccomp_init(struct ayana_prog_seccomp_state *st) {
 
 int ayana_prog_seccomp_validate(const struct ayana_sock_filter *insns, uint32_t len) {
   if (!insns || len == 0u || len > AYANA_PROG_SECCOMP_MAX_INSNS) return -E_INVAL;
+
+  /* Final instruction must be a RET (classic BPF cannot fall off the end). */
   if (BPF_CLASS(insns[len - 1u].code) != CLS_RET) return -E_INVAL;
 
   for (uint32_t i = 0; i < len; i++) {
@@ -90,7 +97,8 @@ int ayana_prog_seccomp_validate(const struct ayana_sock_filter *insns, uint32_t 
       case CLS_LD:
         if (code == (CLS_LD | SZ_W | MODE_ABS)) {
           if (k >= sizeof(struct ayana_seccomp_data) || (k & 3u) != 0u) return -E_INVAL;
-        } else if (code == (CLS_LD | SZ_W | MODE_LEN) || code == (CLS_LD | MODE_IMM)) {
+        } else if (code == (CLS_LD | SZ_W | MODE_LEN) ||
+                   code == (CLS_LD | MODE_IMM)) {
           /* valid */
         } else if (code == (CLS_LD | MODE_MEM)) {
           if (k >= 16u) return -E_INVAL;
@@ -98,8 +106,10 @@ int ayana_prog_seccomp_validate(const struct ayana_sock_filter *insns, uint32_t 
           return -E_INVAL;
         }
         break;
+
       case CLS_LDX:
-        if (code == (CLS_LDX | SZ_W | MODE_LEN) || code == (CLS_LDX | MODE_IMM)) {
+        if (code == (CLS_LDX | SZ_W | MODE_LEN) ||
+            code == (CLS_LDX | MODE_IMM)) {
           /* valid */
         } else if (code == (CLS_LDX | MODE_MEM)) {
           if (k >= 16u) return -E_INVAL;
@@ -107,10 +117,12 @@ int ayana_prog_seccomp_validate(const struct ayana_sock_filter *insns, uint32_t 
           return -E_INVAL;
         }
         break;
+
       case CLS_ST:
       case CLS_STX:
         if (code != cls || k >= 16u) return -E_INVAL;
         break;
+
       case CLS_ALU: {
         uint16_t op = BPF_OP(code);
         uint16_t src = BPF_SRC(code);
@@ -127,10 +139,12 @@ int ayana_prog_seccomp_validate(const struct ayana_sock_filter *insns, uint32_t 
         }
         break;
       }
+
       case CLS_JMP: {
         uint16_t op = BPF_OP(code);
         if (op == JMP_JA) {
-          if (BPF_SRC(code) != SRC_K || k >= len - 1u - i) return -E_INVAL;
+          if (BPF_SRC(code) != SRC_K) return -E_INVAL;
+          if (k >= len - 1u - i) return -E_INVAL;
         } else if (op == JMP_JEQ || op == JMP_JGT || op == JMP_JGE || op == JMP_JSET) {
           if ((uint32_t)insns[i].jt >= len - 1u - i) return -E_INVAL;
           if ((uint32_t)insns[i].jf >= len - 1u - i) return -E_INVAL;
@@ -139,12 +153,15 @@ int ayana_prog_seccomp_validate(const struct ayana_sock_filter *insns, uint32_t 
         }
         break;
       }
+
       case CLS_RET:
         if (code != (CLS_RET | RVAL_K) && code != (CLS_RET | RVAL_A)) return -E_INVAL;
         break;
+
       case CLS_MISC:
         if (code != (CLS_MISC | MISC_TAX) && code != (CLS_MISC | MISC_TXA)) return -E_INVAL;
         break;
+
       default:
         return -E_INVAL;
     }
@@ -178,6 +195,7 @@ int ayana_prog_seccomp_wrap_kernel(uint64_t gate64_lo, uint64_t gate64_hi,
   uint32_t hi_lo = (uint32_t)(gate64_hi & 0xffffffffu);
   uint32_t n = 0;
 
+  /* 8-instruction gate64-allow prefix; non-gate calls fall through to insn 8. */
   emit(out_buf, &n, (uint16_t)(CLS_LD | SZ_W | MODE_ABS), 0, 0, DATA_ARCH);
   emit(out_buf, &n, (uint16_t)(CLS_JMP | JMP_JEQ | SRC_K), 0, 6, AYANA_AUDIT_ARCH_AARCH64);
   emit(out_buf, &n, (uint16_t)(CLS_LD | SZ_W | MODE_ABS), 0, 0, DATA_IP_HI);
@@ -202,7 +220,10 @@ int ayana_prog_seccomp_append(struct ayana_prog_seccomp_state *st,
                               uint16_t len, uint16_t flags) {
   if (!st || !insns_copy || len == 0u) return -E_INVAL;
   ps_lock(st);
-  if (st->count >= AYANA_PROG_SECCOMP_MAX_FILTERS) { ps_unlock(st); return -E_NOMEM; }
+  if (st->count >= AYANA_PROG_SECCOMP_MAX_FILTERS) {
+    ps_unlock(st);
+    return -E_NOMEM;
+  }
   uint32_t idx = st->count;
   st->filters[idx].insns = insns_copy;
   st->filters[idx].len = len;
@@ -223,7 +244,8 @@ static inline uint32_t load_seccomp_word(const struct ayana_seccomp_data *d, uin
 uint32_t ayana_prog_seccomp_run_one(const struct ayana_sock_filter *insns,
                                     uint32_t len,
                                     const struct ayana_seccomp_data *data) {
-  uint32_t A = 0u, X = 0u;
+  uint32_t A = 0u;
+  uint32_t X = 0u;
   uint32_t M[16];
   for (uint32_t i = 0; i < 16u; i++) M[i] = 0u;
 
@@ -232,7 +254,9 @@ uint32_t ayana_prog_seccomp_run_one(const struct ayana_sock_filter *insns,
     const struct ayana_sock_filter *in = &insns[pc];
     uint16_t code = in->code;
     uint32_t k = in->k;
-    switch (BPF_CLASS(code)) {
+    uint16_t cls = BPF_CLASS(code);
+
+    switch (cls) {
       case CLS_LD:
         if (code == (CLS_LD | SZ_W | MODE_ABS)) A = load_seccomp_word(data, k);
         else if (code == (CLS_LD | SZ_W | MODE_LEN)) A = (uint32_t)sizeof(*data);
@@ -240,22 +264,38 @@ uint32_t ayana_prog_seccomp_run_one(const struct ayana_sock_filter *insns,
         else if (code == (CLS_LD | MODE_MEM)) A = M[k & 15u];
         pc++;
         break;
+
       case CLS_LDX:
         if (code == (CLS_LDX | SZ_W | MODE_LEN)) X = (uint32_t)sizeof(*data);
         else if (code == (CLS_LDX | MODE_IMM)) X = k;
         else if (code == (CLS_LDX | MODE_MEM)) X = M[k & 15u];
         pc++;
         break;
-      case CLS_ST:  M[k & 15u] = A; pc++; break;
-      case CLS_STX: M[k & 15u] = X; pc++; break;
+
+      case CLS_ST:
+        M[k & 15u] = A;
+        pc++;
+        break;
+
+      case CLS_STX:
+        M[k & 15u] = X;
+        pc++;
+        break;
+
       case CLS_ALU: {
         uint32_t rhs = (BPF_SRC(code) == SRC_X) ? X : k;
         switch (BPF_OP(code)) {
           case ALU_ADD: A += rhs; break;
           case ALU_SUB: A -= rhs; break;
           case ALU_MUL: A *= rhs; break;
-          case ALU_DIV: if (rhs == 0u) return AYANA_SECCOMP_RET_KILL_THREAD; A /= rhs; break;
-          case ALU_MOD: if (rhs == 0u) return AYANA_SECCOMP_RET_KILL_THREAD; A %= rhs; break;
+          case ALU_DIV:
+            if (rhs == 0u) return AYANA_SECCOMP_RET_KILL_THREAD;
+            A /= rhs;
+            break;
+          case ALU_MOD:
+            if (rhs == 0u) return AYANA_SECCOMP_RET_KILL_THREAD;
+            A %= rhs;
+            break;
           case ALU_OR:  A |= rhs; break;
           case ALU_AND: A &= rhs; break;
           case ALU_XOR: A ^= rhs; break;
@@ -267,6 +307,7 @@ uint32_t ayana_prog_seccomp_run_one(const struct ayana_sock_filter *insns,
         pc++;
         break;
       }
+
       case CLS_JMP: {
         uint16_t op = BPF_OP(code);
         if (op == JMP_JA) {
@@ -282,13 +323,16 @@ uint32_t ayana_prog_seccomp_run_one(const struct ayana_sock_filter *insns,
         }
         break;
       }
+
       case CLS_RET:
         return (BPF_RVAL(code) == RVAL_A) ? A : k;
+
       case CLS_MISC:
         if (code == (CLS_MISC | MISC_TAX)) X = A;
         else if (code == (CLS_MISC | MISC_TXA)) A = X;
         pc++;
         break;
+
       default:
         return AYANA_SECCOMP_RET_KILL_THREAD;
     }
@@ -296,6 +340,8 @@ uint32_t ayana_prog_seccomp_run_one(const struct ayana_sock_filter *insns,
   return AYANA_SECCOMP_RET_KILL_THREAD;
 }
 
+/* Linux seccomp action precedence: KILL_PROCESS is strongest (rank 0),
+ * followed by smaller action codes (KILL_THREAD < TRAP < ERRNO < ... < ALLOW). */
 static inline uint64_t action_rank(uint32_t ret) {
   uint32_t act = ret & AYANA_SECCOMP_RET_ACTION_FULL;
   if (act == AYANA_SECCOMP_RET_KILL_PROCESS) return 0ULL;
@@ -310,6 +356,8 @@ uint32_t ayana_prog_seccomp_eval(const struct ayana_prog_seccomp_state *st,
 
   uint32_t best = AYANA_SECCOMP_RET_ALLOW;
   uint64_t best_rank = action_rank(best);
+
+  /* Evaluate newest-to-oldest: strictly lower rank wins; ties keep newest. */
   for (uint32_t i = cnt; i > 0u; i--) {
     const struct ayana_prog_filter_node *f = &st->filters[i - 1u];
     uint32_t r = ayana_prog_seccomp_run_one(f->insns, f->len, data);

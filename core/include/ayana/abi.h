@@ -65,23 +65,30 @@ static inline int ayana_mask_test(const struct ayana_syscall_mask *m, uint32_t n
   return (int)((m->bits[nr >> 6] >> (nr & 63u)) & 1ULL);
 }
 
-/* Seccomp trap tags carried in SECCOMP_RET_DATA (16 bits). */
+/* Seccomp trap tags carried in SECCOMP_RET_DATA (16 bits).
+ * Untagged SIGSYS (data == 0 or outside AYANA_TAG_MASK) belongs to the
+ * program's own seccomp filter. */
 #define AYANA_TAG_MASK           0xfff0u
 #define AYANA_TAG_BASE           0x3a70u
-#define AYANA_TAG_ENGINE         0x3a71u
-#define AYANA_TAG_DESC           0x3a72u
-#define AYANA_TAG_PLATFORM       0x3a73u
-#define AYANA_TAG_ARCH32         0x3a74u
+#define AYANA_TAG_ENGINE         0x3a71u  /* engine syscall trap */
+#define AYANA_TAG_DESC           0x3a72u  /* descriptor syscall trap */
+#define AYANA_TAG_PLATFORM       0x3a73u  /* census platform-blocked syscall */
+#define AYANA_TAG_ARCH32         0x3a74u  /* 32-bit arch trap before arm32 tbl */
 
 static inline int ayana_is_runtime_tag(uint32_t data) {
   return (data & AYANA_TAG_MASK) == AYANA_TAG_BASE;
 }
 
+/* Header page magic and layout version (execution-model 4.8).
+ * Stubs in the persistent code cache read only fixed offsets from this page,
+ * so offsets never change across app versions. */
 #define AYANA_HEADER_MAGIC       0x41594e41u  /* "AYNA" */
 #define AYANA_HEADER_VERSION     1u
 
+/* Doorbell work bits (execution-model 4.8, 9). */
 #define AYANA_DOORBELL_PAGEOUT   (1ULL << 0)
 
+/* Pending exit-work bits checked in one load on runtime exit (4.4, 9). */
 #define AYANA_EXIT_DEFERRED_SIG  (1ULL << 0)
 #define AYANA_EXIT_STOP_BOUNDARY (1ULL << 1)
 #define AYANA_EXIT_DOORBELL      (1ULL << 2)
@@ -89,24 +96,27 @@ static inline int ayana_is_runtime_tag(uint32_t data) {
 struct ayana_header_page {
   uint32_t magic;              /* offset 0x00 */
   uint32_t version;            /* offset 0x04 */
-  uint64_t dispatch_table;     /* offset 0x08 */
-  uint64_t own_dispatch_table; /* offset 0x10 */
-  uint64_t doorbell_work;      /* offset 0x18 */
-  uint64_t pending_exit_work;  /* offset 0x20 */
-  uint64_t retired_blocks;     /* offset 0x28 */
-  uint64_t gate_entry;         /* offset 0x30 */
-  uint64_t engine_entry;       /* offset 0x38 */
-  uint64_t desc_limit_entry;   /* offset 0x40 */
-  uint64_t desc_mgmt_entry;    /* offset 0x48 */
-  uint64_t sock_fast_entry;    /* offset 0x50 */
-  uint64_t prog_seccomp_entry; /* offset 0x58 */
-  uint64_t doorbell_entry;     /* offset 0x60 */
-  uint64_t nofile_soft_limit;  /* offset 0x68 */
-  uint64_t reserved_fd_floor;  /* offset 0x70 */
-  uint64_t proc_state_seq;     /* offset 0x78 */
-  uint64_t disk_change_gen;    /* offset 0x80 */
+  uint64_t dispatch_table;     /* offset 0x08: active table (doorbell switches) */
+  uint64_t own_dispatch_table; /* offset 0x10: process's own dispatch table */
+  uint64_t doorbell_work;      /* offset 0x18: atomic work mask for doorbell */
+  uint64_t pending_exit_work;  /* offset 0x20: non-zero if any thread has work */
+  uint64_t retired_blocks;     /* offset 0x28: non-zero if stub block retired */
+  uint64_t gate_entry;         /* offset 0x30: syscall gate address */
+  uint64_t engine_entry;       /* offset 0x38: engine syscall entry stub */
+  uint64_t desc_limit_entry;   /* offset 0x40: gate + nofile soft-limit check */
+  uint64_t desc_mgmt_entry;    /* offset 0x48: reserved-fd + limit check */
+  uint64_t sock_fast_entry;    /* offset 0x50: fast NULL-addr sock I/O check */
+  uint64_t prog_seccomp_entry; /* offset 0x58: program BPF filter runner */
+  uint64_t doorbell_entry;     /* offset 0x60: doorbell table target */
+  uint64_t nofile_soft_limit;  /* offset 0x68: virtual RLIMIT_NOFILE soft */
+  uint64_t reserved_fd_floor;  /* offset 0x70: lowest runtime-reserved fd */
+  uint64_t proc_state_seq;     /* offset 0x78: seq counter for vm_readv */
+  uint64_t disk_change_gen;    /* offset 0x80: last snapshot gen with disk mod */
 };
 
+/* Frequently-changing per-process state readable from outside via
+ * process_vm_readv without stopping the process (decision D8, section 4.5).
+ * Writers increment seq (odd while writing, even when consistent). */
 struct ayana_proc_public {
   uint64_t seq;
   uint64_t rlimit_nofile_cur;
@@ -146,6 +156,7 @@ _Static_assert(offsetof(struct ayana_header_page, proc_state_seq) == 0x78, "proc
 _Static_assert(offsetof(struct ayana_header_page, disk_change_gen) == 0x80, "disk_change_gen offset");
 #endif
 
+/* Linux audit architecture constants (fixed values across headers). */
 #define AYANA_AUDIT_ARCH_AARCH64 0xc00000b7u
 #define AYANA_AUDIT_ARCH_ARM     0x40000028u
 #define AYANA_AUDIT_ARCH_X86_64  0xc000003eu

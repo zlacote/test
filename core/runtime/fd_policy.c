@@ -40,7 +40,9 @@ long ayana_fd_policy_setrlimit(struct ayana_fd_policy *p,
 
 long ayana_fd_check_new(const struct ayana_fd_policy *p, long fd) {
   if (!p || fd < 0) return 0;
-  if ((uint64_t)fd >= p->virt_cur || (uint64_t)fd >= p->reserved_floor) return -E_MFILE;
+  if ((uint64_t)fd >= p->virt_cur || (uint64_t)fd >= p->reserved_floor) {
+    return -E_MFILE;
+  }
   return 0;
 }
 
@@ -52,13 +54,17 @@ long ayana_fd_check_pair(const struct ayana_fd_policy *p, int fd0, int fd1) {
 
 long ayana_fd_check_dup_target(const struct ayana_fd_policy *p, long newfd) {
   if (!p || newfd < 0) return -E_BADF;
-  if ((uint64_t)newfd >= p->virt_cur || (uint64_t)newfd >= p->reserved_floor) return -E_BADF;
+  if ((uint64_t)newfd >= p->virt_cur || (uint64_t)newfd >= p->reserved_floor) {
+    return -E_BADF;
+  }
   return 0;
 }
 
 long ayana_fd_check_fcntl_dup_arg(const struct ayana_fd_policy *p, long min_fd) {
   if (!p || min_fd < 0) return -E_INVAL;
-  if ((uint64_t)min_fd >= p->virt_cur || (uint64_t)min_fd >= p->reserved_floor) return -E_INVAL;
+  if ((uint64_t)min_fd >= p->virt_cur || (uint64_t)min_fd >= p->reserved_floor) {
+    return -E_INVAL;
+  }
   return 0;
 }
 
@@ -66,7 +72,9 @@ int ayana_fd_clamp_close_range(const struct ayana_fd_policy *p,
                                uint32_t first, uint32_t last,
                                uint32_t *out_last) {
   if (!p || !out_last || first > last) return -E_INVAL;
-  if (p->reserved_floor == 0ULL || (uint64_t)first >= p->reserved_floor) return 0;
+  if (p->reserved_floor == 0ULL || (uint64_t)first >= p->reserved_floor) {
+    return 0; /* completely in reserved range: no-op success */
+  }
   uint64_t max_user = p->reserved_floor - 1ULL;
   *out_last = ((uint64_t)last > max_user) ? (uint32_t)max_user : last;
   return 1;

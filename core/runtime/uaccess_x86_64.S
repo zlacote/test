@@ -1,5 +1,9 @@
 /*
  * Guarded user memory copy for x86_64 host tests (section 5, C22).
+ *
+ * Leaf functions touching no stack: if SIGSEGV or SIGBUS occurs inside
+ * [ayana_uaccess_start, ayana_uaccess_end), ayana_uaccess_recover() redirects
+ * RIP to ayana_uaccess_fault, returning -EFAULT (-14).
  */
 .text
 .balign 16
@@ -11,6 +15,9 @@
 .globl ayana_uaccess_copy_str_from_user
 
 ayana_uaccess_start:
+
+/* long ayana_uaccess_copy_from_user(void *dst, const void *src, uint64_t len) */
+/* long ayana_uaccess_copy_to_user(void *dst, const void *src, uint64_t len) */
 ayana_uaccess_copy_from_user:
 ayana_uaccess_copy_to_user:
   xorl %eax, %eax
@@ -26,6 +33,7 @@ ayana_uaccess_copy_to_user:
 2:
   ret
 
+/* long ayana_uaccess_copy_str_from_user(char *dst, const char *src, uint64_t max_len) */
 ayana_uaccess_copy_str_from_user:
   testq %rdx, %rdx
   jz 3f
@@ -39,15 +47,16 @@ ayana_uaccess_copy_str_from_user:
   cmpq %rdx, %rcx
   jb 1b
 3:
-  movq $-36, %rax
+  movq $-36, %rax   /* -ENAMETOOLONG */
   ret
 2:
   movq %rcx, %rax
   ret
 
 ayana_uaccess_end:
+
 ayana_uaccess_fault:
-  movq $-14, %rax
+  movq $-14, %rax   /* -EFAULT */
   ret
 
 .section .note.GNU-stack,"",@progbits

@@ -2,7 +2,7 @@
  * Ayana freestanding aarch64 runtime binary entry (Milestone 1, Step 2b).
  *
  * Linked at fixed address 0x7f00000000 carrying the 1 GB runtime window as
- * zero-initialised BSS. Zero libc; zero external symbols; stack frames <= 512 B.
+ * zero-initialised BSS. Zero libc; zero external symbols.
  */
 #define _GNU_SOURCE
 #include <stddef.h>
@@ -103,7 +103,7 @@ static struct ayana_stack_pool g_stack_pool;
 static struct ayana_syscall_mask g_platform_blocked;
 static struct ayana_sock_filter g_filter_buf[512];
 
-/* Single-threaded one-time startup scratch (keeps ayana_rt_main frame << 512 B). */
+/* Single-threaded one-time startup scratch (keeps ayana_rt_main frame <= 512 B). */
 static struct ayana_elf_info g_init_elf_info;
 static struct ayana_min_setup_cfg g_init_scfg;
 static struct ayana_filter_config g_init_fcfg;
@@ -133,6 +133,7 @@ static void __attribute__((noreturn)) rt_die(const char *msg) {
   for (;;) {}
 }
 
+/* Terminate the process with default signal death (exact WTERMSIG). */
 static void __attribute__((noreturn)) rt_die_signal(int sig) {
   struct ayana_ksigaction dfl;
   ayana_memset(&dfl, 0, sizeof(dfl));
@@ -151,6 +152,7 @@ static long rt_mprotect_cb(void *addr, uint64_t len, int prot) {
 }
 
 static int is_syscall_restartable(long nr) {
+  /* Timed waits & sigsuspend never auto-restart on SA_RESTART on Linux. */
   if (nr == 22 || nr == 72 || nr == 73 || nr == 101 || nr == 115 ||
       nr == 133 || nr == 137 || nr == 441) {
     return 0;
@@ -158,6 +160,7 @@ static int is_syscall_restartable(long nr) {
   return 1;
 }
 
+/* SIGSEGV / SIGBUS handler on the 128 KB signal/runtime stack. */
 __attribute__((used))
 void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   ucontext_t *uc = (ucontext_t *)uctx_v;
@@ -167,6 +170,7 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
     return;
   }
 
+  /* Genuine program fault: honour virtual SIGSEGV/SIGBUS disposition (B24). */
   struct ayana_thread *t = &slot->thread;
   struct ayana_sig_table *tbl = ayana_min_get_sig_table(t);
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
@@ -177,6 +181,7 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
                                        NR_RT_SIGACTION);
     if (dr == 1) return;
   }
+  /* Default fatal fault: reset handler and return to faulting instruction. */
   struct ayana_ksigaction dfl;
   ayana_memset(&dfl, 0, sizeof(dfl));
   ayana_gate(NR_RT_SIGACTION, sig, (long)(uintptr_t)&dfl, 0, 8, 0, 0);
@@ -184,11 +189,13 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
   ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_UNBLOCK, (long)(uintptr_t)&bit, 0, 8, 0, 0);
 }
 
+/* Runtime trampoline for all program-installed signal handlers (4.4). */
 __attribute__((used))
 void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   ucontext_t *uc = (ucontext_t *)uctx_v;
   struct ayana_thread *t = &slot->thread;
 
+  /* Defer asynchronous signals arriving while the runtime is executing (G15). */
   if (__atomic_load_n(&slot->sig.in_runtime, __ATOMIC_ACQUIRE) != 0u) {
     ayana_sig_defer_push(&slot->sig, t->header, sig, (const struct ayana_siginfo_raw *)si);
     return;
@@ -203,6 +210,7 @@ void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_t
   if (dr < 0) rt_die_signal(sig);
 }
 
+/* C body of SIGSYS handler on the thread's 128 KB signal/runtime stack. */
 __attribute__((used))
 void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   (void)sig;
@@ -217,6 +225,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   struct ayana_sig_table *tbl = ayana_min_get_sig_table(t);
   uint64_t stub_addr = (uint64_t)(uintptr_t)ayana_sig_return_stub;
 
+  /* 1. Untagged SIGSYS (or program's own SECCOMP_RET_TRAP winning in kernel). */
   if (!ayana_is_runtime_tag(tag)) {
     __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
     if (tbl) {
@@ -238,6 +247,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   long ret = 0;
   int ran_syscall = 1;
 
+  /* 2. Program seccomp filter evaluation (4.2, B9). */
   if (target == t->header->prog_seccomp_entry) {
     const struct ayana_prog_seccomp_state *ps = ayana_min_get_prog_seccomp(t);
     struct ayana_seccomp_data sd;
@@ -268,6 +278,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
       ret = -(long)(data & 0xfffu);
       ran_syscall = 0;
     } else {
+      /* ALLOW / LOG: continue to base dispatch route. */
       enum ayana_dispatch_kind base_k = ayana_dispatch_base_route(
           (uint32_t)nr, t->cond_flags, t->platform_blocked);
       target = (base_k == AYANA_DISP_DIRECT) ? t->header->gate_entry : t->header->engine_entry;
@@ -283,6 +294,7 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   }
   uc->uc_mcontext.regs[0] = (uint64_t)ret;
 
+  /* 3. Single-load exit work check for deferred asynchronous signals (4.4, B27). */
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
   if (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
     struct ayana_deferred_sig def;
