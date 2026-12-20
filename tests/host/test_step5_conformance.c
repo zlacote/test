@@ -359,8 +359,39 @@ int main(void) {
           ayana_engine_syscall(&t, 36, a_rt_sym2, 0) == 0 &&
           ayana_engine_syscall(&t, 34, a_rt_mk, 0) == 0 &&
           ayana_engine_syscall(&t, 35, a_rt_rm, 0) == 0 &&
-          ayana_engine_syscall(&t, 56, a_rt_wro, 0) == -EROFS &&
+          ayana_engine_syscall(&t, 56, a_rt_wro, 0) == -EROFS);
+
+    /* Regression 7: a symlink loop under an active runtime mount must fail with
+     * -ELOOP on every path op and must never be "resolved" through a half-built path.
+     * Before the fix readlinkat ignored refine's error and read the wrong symlink,
+     * and unlinkat could land on the loop symlink instead of the requested path. */
+    long a_loop_a[6]  = { (long)(uintptr_t)"/tmp/rt_loop_b", AT_FDCWD, (long)(uintptr_t)"/tmp/rt_loop_a", 0, 0, 0 };
+    long a_loop_b[6]  = { (long)(uintptr_t)"/tmp/rt_loop_a", AT_FDCWD, (long)(uintptr_t)"/tmp/rt_loop_b", 0, 0, 0 };
+    char loop_buf[64];
+    long a_loop_rl[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_loop_a/x", (long)(uintptr_t)loop_buf, (long)sizeof(loop_buf), 0, 0 };
+    long a_loop_ul[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_loop_a/x", 0, 0, 0, 0 };
+    check("fs: symlink loop under runtime mount: symlinks created",
+          ayana_engine_syscall(&t, 36, a_loop_a, 0) == 0 &&
+          ayana_engine_syscall(&t, 36, a_loop_b, 0) == 0);
+    check("fs: symlink loop under runtime mount -> readlinkat returns -ELOOP",
+          ayana_engine_syscall(&t, 78, a_loop_rl, 0) == -ELOOP);
+    check("fs: symlink loop under runtime mount -> unlinkat returns -ELOOP",
+          ayana_engine_syscall(&t, 35, a_loop_ul, 0) == -ELOOP);
+    {
+      char pa[512], pb[512];
+      struct stat sa, sb;
+      snprintf(pa, sizeof(pa), "%s/tmp/rt_loop_a", rootdir);
+      snprintf(pb, sizeof(pb), "%s/tmp/rt_loop_b", rootdir);
+      check("fs: symlink loop survives failed unlinkat (both links still present)",
+            lstat(pa, &sa) == 0 && S_ISLNK(sa.st_mode) &&
+            lstat(pb, &sb) == 0 && S_ISLNK(sb.st_mode));
+    }
+    check("fs: runtime mount teardown (umount2) ok",
           ayana_engine_syscall(&t, 39, a_rt_umnt, 0) == 0);
+    long a_loop_rm_a[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_loop_a", 0, 0, 0, 0 };
+    long a_loop_rm_b[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_loop_b", 0, 0, 0, 0 };
+    ayana_engine_syscall(&t, 35, a_loop_rm_a, 0);
+    ayana_engine_syscall(&t, 35, a_loop_rm_b, 0);
     long a_rm_s1[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_etc_sym", 0, 0, 0, 0 };
     long a_rm_s2[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_ro_sym", 0, 0, 0, 0 };
     ayana_engine_syscall(&t, 35, a_rm_s1, 0);

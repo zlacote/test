@@ -1188,7 +1188,10 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     struct ayana_mount_match m;
     int rc = ayana_mount_resolve_at(&ctx->mount, dirfd, sc->tmp, sc, &m, t->ops->gate, &g_mnt_nrs);
     if (rc < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return rc; }
-    ayana_mount_refine_real(&ctx->mount, &m, 1, sc, t->ops->gate, &g_mnt_nrs);
+    /* A refine error (-ELOOP, -ENAMETOOLONG, ...) leaves sc->real half-built:
+     * never hand that path to the kernel, return the error instead. */
+    int rrc = ayana_mount_refine_real(&ctx->mount, &m, 1, sc, t->ops->gate, &g_mnt_nrs);
+    if (rrc < 0) { ayana_arena_free(ar, sc, sizeof(*sc)); return rrc; }
     dirfd = AT_FDCWD_VAL;
     rpath = sc->real;
   }
@@ -1787,9 +1790,12 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
             t->ops->gate(NR_UNLINKAT, args[0], (long)(uintptr_t)sc->tmp, 0, 0, 0, 0);
           } else {
             struct ayana_mount_match um;
+            /* Only unlink when the path resolved cleanly: on a refine error we
+             * would otherwise unlink whatever sc->real currently holds (e.g. the
+             * loop symlink itself). Leaving the created file is the safe outcome. */
             if (ayana_mount_resolve_at(&ctx->mount, args[0], sc->tmp, sc, &um,
-                                       t->ops->gate, &g_mnt_nrs) > 0) {
-              ayana_mount_refine_real(&ctx->mount, &um, 1, sc, t->ops->gate, &g_mnt_nrs);
+                                       t->ops->gate, &g_mnt_nrs) > 0 &&
+                ayana_mount_refine_real(&ctx->mount, &um, 1, sc, t->ops->gate, &g_mnt_nrs) >= 0) {
               t->ops->gate(NR_UNLINKAT, AT_FDCWD_VAL, (long)(uintptr_t)sc->real, 0, 0, 0, 0);
             }
           }
