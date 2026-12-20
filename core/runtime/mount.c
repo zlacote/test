@@ -21,11 +21,20 @@
 #define O_RDWR_V       2ULL
 #define O_CREAT_V      0100ULL
 #define O_TRUNC_V      01000ULL
-#define O_DIRECTORY_V  040000ULL
+/* Open-flag values follow the ABI of the architecture being built: the flags
+ * reaching this file come from that ABI (guest syscall args on device, host
+ * constants in tests), and openat2 rejects any unknown bit with EINVAL. */
+#if defined(__x86_64__)
+#define O_DIRECTORY_V  0200000ULL
 #define O_NOFOLLOW_V   0400000ULL
+#define O_TMPFILE_V    020200000ULL   /* __O_TMPFILE | O_DIRECTORY */
+#else /* aarch64 (asm-generic fcntl layout) */
+#define O_DIRECTORY_V  040000ULL
+#define O_NOFOLLOW_V   0100000ULL
+#define O_TMPFILE_V    020040000ULL   /* __O_TMPFILE | O_DIRECTORY */
+#endif
 #define O_CLOEXEC_V    02000000ULL
 #define O_PATH_V       010000000ULL
-#define O_TMPFILE_V    020040000ULL
 
 static inline void mnt_lock(struct ayana_mount_table *mt) {
   while (__atomic_exchange_n(&mt->lock, 1u, __ATOMIC_ACQUIRE) != 0u) {
@@ -157,6 +166,16 @@ long ayana_mount_remove(struct ayana_mount_table *mt, const char *vprefix) {
       mt->rows[i].active = 0u;
       mt->rows[i].dir_fd = -1;
       if (mt->count > 0u) mt->count--;
+      /* Recompute the runtime-mount flag: it gates absolute-symlink refinement,
+       * so a stale 1 after umount2 would let symlinks escape the rootfs. */
+      uint32_t any_runtime = 0u;
+      for (uint32_t j = 0; j < AYANA_MAX_MOUNTS; j++) {
+        if (mt->rows[j].active && (mt->rows[j].flags & AYANA_MNT_F_RUNTIME) != 0u) {
+          any_runtime = 1u;
+          break;
+        }
+      }
+      mt->has_runtime_mounts = any_runtime;
       mnt_unlock(mt);
       return 0;
     }
