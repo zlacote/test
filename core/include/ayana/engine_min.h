@@ -54,6 +54,7 @@ struct ayana_min_setup_cfg {
 void ayana_min_engine_setup(struct ayana_thread *t, const struct ayana_min_setup_cfg *scfg);
 void ayana_min_post_fork(struct ayana_thread *t, uint32_t child_tid);
 void ayana_min_record_child(struct ayana_thread *t, uint32_t child_pid);
+void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt);
 void ayana_min_set_vfd_active(struct ayana_thread *t);
 void ayana_min_sync_vfd_cond(struct ayana_thread *t);
 void ayana_min_init_vfork_shadow(struct ayana_thread *t, struct ayana_vfork_shadow *out);

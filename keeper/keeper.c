@@ -488,6 +488,11 @@ static void wake_cleanup_waiters(struct keeper_ctx *k, uint32_t pid_real) {
   }
 }
 
+static int proc_is_gone_esrch(uint32_t pid_real) {
+  if (pid_real == 0u) return 1;
+  return (kill((pid_t)pid_real, 0) == -1 && errno == ESRCH) ? 1 : 0;
+}
+
 static void mark_proc_dead_and_cleaned(struct keeper_ctx *k, uint32_t pid_real, int from_tracer) {
   for (uint32_t i = 0; i < AYANA_KEEPER_MAX_PROCS; i++) {
     if (!k->procs[i].in_use || k->procs[i].pid_real != pid_real) continue;
@@ -710,12 +715,17 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
 
     case AYANA_KOP_PROC_EXEC: {
       int s = register_or_update_proc(k, req.pid_real, req.pid_virt, 0u, 0u, 0u);
-      if (s >= 0 && (k->procs[s].flags & AYANA_SHPROC_F_TRACED) != 0u) {
-        k->procs[s].flags &= ~(AYANA_SHPROC_F_TRACED | AYANA_SHPROC_F_NEEDS_CLEANUP);
-        struct trace_cmd cmd = { TCMD_DETACH, req.pid_real, 0u, 0u, 0ULL };
-        ssize_t w = write(k->tcmd_pipe[1], &cmd, sizeof(cmd));
-        (void)w;
-        publish_procs_table(k);
+      if (s < 0) {
+        rep.status = s;
+      } else {
+        rep.val0 = k->procs[s].pid_virt;
+        if ((k->procs[s].flags & AYANA_SHPROC_F_TRACED) != 0u) {
+          k->procs[s].flags &= ~(AYANA_SHPROC_F_TRACED | AYANA_SHPROC_F_NEEDS_CLEANUP);
+          struct trace_cmd cmd = { TCMD_DETACH, req.pid_real, 0u, 0u, 0ULL };
+          ssize_t w = write(k->tcmd_pipe[1], &cmd, sizeof(cmd));
+          (void)w;
+          publish_procs_table(k);
+        }
       }
       rep.shstate_seq = hdr->global_seq;
       send_reply_io(cfd, &rep, NULL, 0u, -1);
@@ -788,7 +798,7 @@ static void handle_client_msg(struct keeper_ctx *k, int cfd) {
             rep.status = 0;
           } else {
             k->procs[s].flags &= ~(AYANA_SHPROC_F_TRACED | AYANA_SHPROC_F_NEEDS_CLEANUP);
-            if (k->procs[s].pidfd < 0) {
+            if (k->procs[s].pidfd < 0 && (ack == -ESRCH || proc_is_gone_esrch(req.pid_real))) {
               mark_proc_dead_and_cleaned(k, req.pid_real, 0);
             } else {
               publish_procs_table(k);
@@ -968,7 +978,7 @@ static int init_or_recover_shstate(struct keeper_ctx *k, const struct ayana_keep
       if (ayana_shstate_read_cell(&view, AYANA_TBL_PROCS, i, &cell, sizeof(cell)) <= 0) break;
       if ((cell.flags & AYANA_SHPROC_F_ALIVE) == 0u) continue;
       int s = register_or_update_proc(k, cell.pid_real, cell.pid_virt, cell.ppid_virt, cell.uid, cell.gid);
-      if (s >= 0 && k->procs[s].pidfd < 0) {
+      if (s >= 0 && k->procs[s].pidfd < 0 && proc_is_gone_esrch(cell.pid_real)) {
         mark_proc_dead_and_cleaned(k, cell.pid_real, 1);
       }
     }

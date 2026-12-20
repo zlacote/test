@@ -100,6 +100,8 @@ long ayana_mount_add(struct ayana_mount_table *mt,
                      int32_t dir_fd);
 
 long ayana_mount_remove(struct ayana_mount_table *mt, const char *vprefix);
+long ayana_mount_remove_ex(struct ayana_mount_table *mt, const char *vprefix,
+                           int32_t *out_dir_fd);
 
 int  ayana_mount_is_mountpoint(const struct ayana_mount_table *mt, const char *norm_vpath);
 
@@ -140,7 +142,7 @@ int  ayana_mount_resolve_at(const struct ayana_mount_table *mt,
  * (e.g. /etc/alternatives, /var/run -> /run, /etc/ssl/certs) never escape
  * to Android's root. Updates `sc->real` if resolved. */
 int ayana_mount_refine_real(const struct ayana_mount_table *mt,
-                            const struct ayana_mount_match *m,
+                            struct ayana_mount_match *m,
                             int nofollow,
                             struct ayana_mount_scratch *sc,
                             ayana_gate_fn gate,

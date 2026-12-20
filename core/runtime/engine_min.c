@@ -171,6 +171,7 @@
 #define AT_FDCWD_VAL        -100L
 #define AT_SYMLINK_NOFOLLOW 0x100L
 #define AT_REMOVEDIR_VAL    0x200L
+#define WNOWAIT_VAL         0x01000000L
 #define AT_SYMLINK_FOLLOW   0x400L
 #define AT_EMPTY_PATH_BIT   0x1000L
 #define O_RDONLY_VAL        0L
@@ -430,6 +431,24 @@ void ayana_min_record_child(struct ayana_thread *t, uint32_t child_pid) {
   if (!t || !t->engine_ctx || child_pid == 0u) return;
   struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
   ayana_pid_record_local_child(&ctx->pid_ns, child_pid);
+}
+
+void ayana_min_update_pid_virt(struct ayana_thread *t, uint32_t new_pid_virt) {
+  if (!t || !t->engine_ctx || new_pid_virt == 0u) return;
+  struct ayana_min_ctx *ctx = (struct ayana_min_ctx *)t->engine_ctx;
+  if (t->tid_real == t->pid_real) t->tid_virt = new_pid_virt;
+  t->pid_virt = new_pid_virt;
+  ctx->pid_ns.pid_virt = new_pid_virt;
+  ctx->pid_ns.is_init = (new_pid_virt == 1u) ? 1u : 0u;
+  ctx->pid_ns.is_translated = (new_pid_virt != ctx->pid_ns.pid_real) ? 1u : 0u;
+  if (ctx->pid_ns.is_translated && (t->cond_flags & AYANA_COND_PID_TRANS) == 0u) {
+    uint32_t old_c = t->cond_flags;
+    t->cond_flags = old_c | AYANA_COND_PID_TRANS;
+    if (t->dispatch_table) {
+      ayana_dispatch_update(t->dispatch_table, old_c, t->cond_flags,
+                            t->platform_blocked, &ctx->disp_targets);
+    }
+  }
 }
 
 void ayana_min_set_vfd_active(struct ayana_thread *t) {
@@ -781,8 +800,9 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
                             ctx->creds.euid, ayana_creds_has_cap(&ctx->creds, AYANA_CAP_KILL),
                             NR_KILL);
     case NR_TKILL: {
-      if (args[0] <= 0) return -E_INVAL;
-      uint32_t vtid = (uint32_t)args[0];
+      int32_t tid32 = (int32_t)args[0];
+      if (tid32 <= 0) return -E_INVAL;
+      uint32_t vtid = (uint32_t)tid32;
       if (vtid == t->tid_virt) {
         return t->ops->gate(NR_TGKILL, (long)ctx->pid_ns.pid_real, (long)t->tid_real, args[1], 0, 0, 0);
       }
@@ -794,8 +814,10 @@ static long handle_pid_ns_syscalls(struct ayana_thread *t, struct ayana_min_ctx 
       return t->ops->gate(NR_TGKILL, (long)rtid, (long)rtid, args[1], 0, 0, 0);
     }
     case NR_TGKILL: {
-      if (args[0] <= 0 || args[1] <= 0) return -E_INVAL;
-      uint32_t rtgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)args[0]);
+      int32_t tgid32 = (int32_t)args[0];
+      int32_t tid32 = (int32_t)args[1];
+      if (tgid32 <= 0 || tid32 <= 0) return -E_INVAL;
+      uint32_t rtgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)tgid32);
       if (rtgid == 0u) return -3 /* -ESRCH */;
       uint32_t rtid;
       if (rtgid == ctx->pid_ns.pid_real) {
@@ -884,7 +906,7 @@ static long handle_execve(struct ayana_thread *t, struct ayana_min_ctx *ctx,
   struct ayana_arena *ar = thread_arena(t, ctx);
   if (!ar) return -E_NOMEM;
 
-  long dirfd = (nr == NR_EXECVEAT) ? args[0] : AT_FDCWD_VAL;
+  long dirfd = (nr == NR_EXECVEAT) ? (long)(int32_t)args[0] : AT_FDCWD_VAL;
   const char *user_path = (const char *)(uintptr_t)((nr == NR_EXECVEAT) ? args[1] : args[0]);
   long user_argv = (nr == NR_EXECVEAT) ? args[2] : args[1];
   long user_envp = (nr == NR_EXECVEAT) ? args[3] : args[2];
@@ -1160,7 +1182,7 @@ static long handle_readlinkat(struct ayana_thread *t, struct ayana_min_ctx *ctx,
     return cr < 0 ? cr : (long)vlen;
   }
 
-  long dirfd = args[0];
+  long dirfd = (long)(int32_t)args[0];
   const char *rpath = sc->tmp;
   if (ctx->mount.active_ns) {
     struct ayana_mount_match m;
@@ -1256,7 +1278,15 @@ static long handle_mount_umount(struct ayana_thread *t, struct ayana_min_ctx *ct
     struct ayana_mount_match m;
     int rc = ayana_mount_resolve_at(&ctx->mount, AT_FDCWD_VAL, sc->tmp, sc, &m,
                                     t->ops->gate, &g_mnt_nrs);
-    r = (rc < 0) ? rc : ayana_mount_remove(&ctx->mount, sc->virt);
+    if (rc < 0) {
+      r = rc;
+    } else {
+      int32_t old_fd = -1;
+      r = ayana_mount_remove_ex(&ctx->mount, sc->virt, &old_fd);
+      if (r == 0 && old_fd >= 0 && old_fd != ctx->mount.root_fd) {
+        t->ops->gate(NR_CLOSE, (long)old_fd, 0, 0, 0, 0, 0);
+      }
+    }
   } else {
     uint64_t mflags = (uint64_t)args[3];
     uint32_t rflags = AYANA_MNT_F_RUNTIME | ((mflags & MS_RDONLY_BIT) ? AYANA_MNT_F_RDONLY : 0u);
@@ -1852,7 +1882,7 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
 
     if (ctx->mount.active_ns) {
       int da = d->dirfd_arg[i];
-      long dfd = (da >= 0) ? args[da] : AT_FDCWD_VAL;
+      long dfd = (da >= 0) ? (long)(int32_t)args[da] : AT_FDCWD_VAL;
       int rc = ayana_mount_resolve_at(&ctx->mount, dfd, cur->tmp, cur, &m[i],
                                       t->ops->gate, &g_mnt_nrs);
       if (rc < 0) {
@@ -1892,7 +1922,17 @@ long handle_path_syscall(struct ayana_thread *t, struct ayana_min_ctx *ctx,
           nf = 1;
         }
       }
-      ayana_mount_refine_real(&ctx->mount, &m[i], nf, cur, t->ops->gate, &g_mnt_nrs);
+      int rrc = ayana_mount_refine_real(&ctx->mount, &m[i], nf, cur, t->ops->gate, &g_mnt_nrs);
+      if (rrc < 0) {
+        if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
+        ayana_arena_free(ar, sc, sizeof(*sc));
+        return rrc;
+      }
+      if ((m[i].flags & AYANA_MNT_F_RDONLY) != 0u && (d->flags & AYANA_SCF_DISK_MOD) != 0u) {
+        if (sc2) ayana_arena_free(ar, sc2, sizeof(*sc2));
+        ayana_arena_free(ar, sc, sizeof(*sc));
+        return -E_ROFS;
+      }
       x[pa] = (long)(uintptr_t)cur->real;
       if (da >= 0) x[da] = AT_FDCWD_VAL;
     } else {
@@ -1991,22 +2031,28 @@ void sync_reaped_child(struct ayana_thread *t, struct ayana_min_ctx *ctx, uint32
 
 static __attribute__((noinline))
 long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
-  long id_in = args[1];
-  if (args[0] == 1L /* P_PID */ && id_in > 0) {
-    uint32_t rpid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)id_in);
+  int32_t idtype = (int32_t)args[0];
+  int32_t id32 = (int32_t)args[1];
+  int32_t opts = (int32_t)args[3];
+  long id_in = (long)id32;
+  if (idtype == 1 /* P_PID */ && id32 > 0) {
+    uint32_t rpid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)id32);
     if (rpid != 0u) id_in = (long)rpid;
-  } else if (args[0] == 2L /* P_PGID */) {
-    uint32_t vpgid = (id_in <= 0) ? ctx->pid_ns.pgid_virt : (uint32_t)id_in;
+  } else if (idtype == 2 /* P_PGID */) {
+    uint32_t vpgid = (id32 <= 0) ? ctx->pid_ns.pgid_virt : (uint32_t)id32;
     uint32_t rpgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, vpgid);
     if (rpgid == 0u) return -E_CHILD;
     id_in = (long)rpgid;
   }
-  long r = t->ops->gate(NR_WAITID, args[0], id_in, args[2], args[3], args[4], 0);
+  long r = t->ops->gate(NR_WAITID, (long)idtype, id_in, args[2], (long)opts, args[4], 0);
   if (r == 0 && args[2] != 0) {
     int32_t reaped_pid = 0;
     uint8_t *infop = (uint8_t *)(uintptr_t)args[2];
     if (t->ops->copy_from_user(&reaped_pid, infop + 16u, sizeof(reaped_pid)) == 0 && reaped_pid > 0) {
-      sync_reaped_child(t, ctx, (uint32_t)reaped_pid);
+      /* WNOWAIT leaves the child waitable; do not forget it until actually reaped. */
+      if (((long)opts & WNOWAIT_VAL) == 0L) {
+        sync_reaped_child(t, ctx, (uint32_t)reaped_pid);
+      }
       if (ctx->shstate.base) {
         int32_t vpid = (int32_t)ayana_pid_r2v(&ctx->pid_ns, &ctx->shstate, (uint32_t)reaped_pid);
         if (vpid != reaped_pid) {
@@ -2020,16 +2066,17 @@ long handle_waitid(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long
 
 static __attribute__((noinline))
 long handle_wait4(struct ayana_thread *t, struct ayana_min_ctx *ctx, const long args[6]) {
-  long pid_in = args[0];
-  if (pid_in > 0) {
-    uint32_t rpid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)pid_in);
+  int32_t pid32 = (int32_t)args[0];
+  long pid_in = (long)pid32;
+  if (pid32 > 0) {
+    uint32_t rpid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, (uint32_t)pid32);
     if (rpid != 0u) pid_in = (long)rpid;
-  } else if (pid_in == 0 && (ctx->pid_ns.is_translated || ctx->shstate.base != NULL)) {
+  } else if (pid32 == 0 && (ctx->pid_ns.is_translated || ctx->shstate.base != NULL)) {
     uint32_t rpgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, ctx->pid_ns.pgid_virt);
     if (rpgid == 0u) return -E_CHILD;
     pid_in = -(long)rpgid;
-  } else if (pid_in < -1) {
-    uint32_t vpgid = (uint32_t)(-(int64_t)pid_in);
+  } else if (pid32 < -1) {
+    uint32_t vpgid = (uint32_t)(-(int64_t)pid32);
     uint32_t rpgid = ayana_pid_v2r(&ctx->pid_ns, &ctx->shstate, vpgid);
     if (rpgid == 0u) return -E_CHILD;
     pid_in = -(long)rpgid;
@@ -2212,7 +2259,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
 
   if (ctx) {
     if (nr == NR_CLOSE) {
-      if (ayana_fd_is_reserved(&ctx->fd_policy, args[0])) return -E_BADF;
+      if (ayana_fd_is_reserved(&ctx->fd_policy, (long)(int32_t)args[0])) return -E_BADF;
     } else if (nr == NR_CLOSE_RANGE) {
       uint32_t clamped = 0u;
       int rc = ayana_fd_clamp_close_range(&ctx->fd_policy,
@@ -2221,23 +2268,27 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
       if (rc == 0) return 0;
       return t->ops->gate(NR_CLOSE_RANGE, args[0], (long)clamped, args[2], 0, 0, 0);
     } else if (nr == NR_DUP) {
-      if (ayana_fd_is_reserved(&ctx->fd_policy, args[0])) return -E_BADF;
-      long nfd = t->ops->gate(NR_DUP, args[0], 0, 0, 0, 0, 0);
+      long fd0 = (long)(int32_t)args[0];
+      if (ayana_fd_is_reserved(&ctx->fd_policy, fd0)) return -E_BADF;
+      long nfd = t->ops->gate(NR_DUP, fd0, 0, 0, 0, 0, 0);
       if (nfd >= 0 && ayana_fd_check_new(&ctx->fd_policy, nfd) < 0) {
         t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
         return -E_MFILE;
       }
       return nfd;
     } else if (nr == NR_DUP3) {
-      if (ayana_fd_is_reserved(&ctx->fd_policy, args[0])) return -E_BADF;
-      long dc = ayana_fd_check_dup_target(&ctx->fd_policy, args[1]);
+      if (ayana_fd_is_reserved(&ctx->fd_policy, (long)(int32_t)args[0])) return -E_BADF;
+      long dc = ayana_fd_check_dup_target(&ctx->fd_policy, (long)(int32_t)args[1]);
       if (dc < 0) return dc;
     } else if (nr == NR_FCNTL) {
-      if (ayana_fd_is_reserved(&ctx->fd_policy, args[0])) return -E_BADF;
-      if (args[1] == F_DUPFD_CMD || args[1] == F_DUPFD_CLOEXEC_CMD) {
-        long fc = ayana_fd_check_fcntl_dup_arg(&ctx->fd_policy, args[2]);
+      long fd0 = (long)(int32_t)args[0];
+      long cmd = (long)(int32_t)args[1];
+      if (ayana_fd_is_reserved(&ctx->fd_policy, fd0)) return -E_BADF;
+      if (cmd == F_DUPFD_CMD || cmd == F_DUPFD_CLOEXEC_CMD) {
+        long min_fd = (long)(int32_t)args[2];
+        long fc = ayana_fd_check_fcntl_dup_arg(&ctx->fd_policy, min_fd);
         if (fc < 0) return fc;
-        long nfd = t->ops->gate(NR_FCNTL, args[0], args[1], args[2], 0, 0, 0);
+        long nfd = t->ops->gate(NR_FCNTL, fd0, cmd, min_fd, 0, 0, 0);
         if (nfd >= 0 && ayana_fd_check_new(&ctx->fd_policy, nfd) < 0) {
           t->ops->gate(NR_CLOSE, nfd, 0, 0, 0, 0, 0);
           return -E_MFILE;

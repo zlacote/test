@@ -64,6 +64,7 @@ extern void __attribute__((noreturn)) ayana_thread_exit_on_user_stack(
 
 #define NR_DUP3           24
 #define NR_FCNTL          25
+#define NR_CHDIR          49
 #define NR_OPENAT         56
 #define NR_CLOSE          57
 #define NR_WRITE          64
@@ -162,7 +163,11 @@ void rt_connect_and_register_keeper(struct ayana_thread_slot *slot, uint32_t op)
       req.pid_real = slot->thread.pid_real;
       req.tid_real = slot->thread.tid_real;
       req.pid_virt = slot->thread.pid_virt;
-      ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs);
+      if (ayana_keeper_conn_rpc(&slot->keeper, &req, &rep, ayana_gate, &knrs) == 0 &&
+          (op == AYANA_KOP_PROC_FORK || op == AYANA_KOP_PROC_EXEC) &&
+          rep.val0 != 0ULL && rep.val0 != (uint64_t)slot->thread.pid_virt) {
+        ayana_min_update_pid_virt(&slot->thread, (uint32_t)rep.val0);
+      }
     }
   }
 }
@@ -769,6 +774,8 @@ void ayana_rt_main(uint64_t *orig_sp) {
       long kl = ayana_gate(NR_READLINKAT, AT_FDCWD_VAL, (long)(uintptr_t)fdp,
                            (long)(uintptr_t)g_init_root_kreal, (long)(sizeof(g_init_root_kreal) - 1u), 0, 0);
       g_init_root_kreal[(kl > 0) ? kl : 0] = '\0';
+      /* Enter container root so initial relative paths resolve inside rootfs, not host cwd. */
+      ayana_gate(NR_CHDIR, (long)(uintptr_t)g_init_root_real, 0, 0, 0, 0, 0);
     }
   }
   ayana_mount_init(&g_init_mt, g_init_root_real, g_init_root_kreal, root_fd);

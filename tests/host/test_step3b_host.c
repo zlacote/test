@@ -393,13 +393,17 @@ static void test_step3b_anomalies_ab(void) {
   check("fixB2: openat(O_CREAT,0440) without xattr -> -EOPNOTSUPP + unlinks",
         ayana_engine_syscall(&tx, 56, a_ocr, 0) == -EOPNOTSUPP && g_xattr_unlink_called == 1);
 
-  /* Tail 2: waitid forgets local child so subsequent kill returns -ESRCH. */
+  /* Tail 2 + WNOWAIT: waitid(WNOWAIT) keeps local child; real waitid forgets it. */
   ayana_min_record_child(&tx, 7777u);
   uint8_t fake_si[128];
   memset(fake_si, 0, sizeof(fake_si));
+  long a_wid_nw[6] = { 1 /* P_PID */, 7777, (long)(uintptr_t)fake_si, 4 | 0x01000000 /* WEXITED|WNOWAIT */, 0, 0 };
   long a_wid[6] = { 1 /* P_PID */, 7777, (long)(uintptr_t)fake_si, 4 /* WEXITED */, 0, 0 };
   long a_kil[6] = { 7777, 0, 0, 0, 0, 0 };
-  check("fixA2: waitid succeeds and forgets local child 7777",
+  check("fixA2a: waitid(WNOWAIT) does NOT forget local child 7777",
+        ayana_engine_syscall(&tx, 95, a_wid_nw, 0) == 0 &&
+        ayana_engine_syscall(&tx, 129, a_kil, 0) == 0);
+  check("fixA2b: waitid(WEXITED) forgets local child 7777",
         ayana_engine_syscall(&tx, 95, a_wid, 0) == 0 &&
         ayana_engine_syscall(&tx, 129, a_kil, 0) == -ESRCH);
 

@@ -330,6 +330,42 @@ int main(void) {
           ayana_engine_syscall(&vf, 173, z0, 0) == 1 &&
           ayana_engine_syscall(&t, 172, z0, 0) == 1);
 
+    /* Regression 5: aarch64 zero-extended 32-bit AT_FDCWD (0x00000000ffffff9c) in mkdirat & openat! */
+    char saved_cwd[512] = {0};
+    check("abi: save host cwd & chdir('/tmp') in container",
+          getcwd(saved_cwd, sizeof(saved_cwd)) != NULL &&
+          ayana_engine_syscall(&t, 49 /* NR_CHDIR */, (long[6]){(long)(uintptr_t)"/tmp",0,0,0,0,0}, 0) == 0);
+    long zext_atfdcwd = (long)(uint32_t)(int32_t)AT_FDCWD;
+    long a_zext_mk[6] = { zext_atfdcwd, (long)(uintptr_t)".", 0700, 0, 0, 0 };
+    check("abi: zero-extended AT_FDCWD mkdirat('.') returns -EEXIST (never -ENOENT)",
+          ayana_engine_syscall(&t, 34, a_zext_mk, 0) == -EEXIST);
+    long a_zext_op[6] = { zext_atfdcwd, (long)(uintptr_t)"../etc/hostname", O_RDONLY, 0, 0, 0 };
+    long zfd = ayana_engine_syscall(&t, 56, a_zext_op, 0);
+    if (zfd >= 0) close((int)zfd);
+    check("abi: zero-extended AT_FDCWD openat('../etc/hostname') succeeds", zfd >= 0);
+    check("abi: restore host cwd", chdir(saved_cwd) == 0);
+
+    /* Regression 6: absolute symlink confinement & RO mount crossing WHILE runtime mount is active! */
+    long a_rt_mnt[6] = { (long)(uintptr_t)"/etc", (long)(uintptr_t)"/ro_src", 0, 0x1001L /* MS_BIND|MS_RDONLY */, 0, 0 };
+    long a_rt_sym1[6] = { (long)(uintptr_t)"/etc", AT_FDCWD, (long)(uintptr_t)"/tmp/rt_etc_sym", 0, 0, 0 };
+    long a_rt_sym2[6] = { (long)(uintptr_t)"/ro_src/hostname", AT_FDCWD, (long)(uintptr_t)"/tmp/rt_ro_sym", 0, 0, 0 };
+    long a_rt_mk[6]   = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_etc_sym/sub_during_rt", 0755, 0, 0, 0 };
+    long a_rt_rm[6]   = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_etc_sym/sub_during_rt", AT_REMOVEDIR, 0, 0, 0 };
+    long a_rt_wro[6]  = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_ro_sym", O_WRONLY, 0, 0, 0 };
+    long a_rt_umnt[6] = { (long)(uintptr_t)"/ro_src", 0, 0, 0, 0, 0 };
+    check("fs: runtime mount + abs symlink stays confined AND symlink into RO mount gives -EROFS",
+          ayana_engine_syscall(&t, 40, a_rt_mnt, 0) == 0 &&
+          ayana_engine_syscall(&t, 36, a_rt_sym1, 0) == 0 &&
+          ayana_engine_syscall(&t, 36, a_rt_sym2, 0) == 0 &&
+          ayana_engine_syscall(&t, 34, a_rt_mk, 0) == 0 &&
+          ayana_engine_syscall(&t, 35, a_rt_rm, 0) == 0 &&
+          ayana_engine_syscall(&t, 56, a_rt_wro, 0) == -EROFS &&
+          ayana_engine_syscall(&t, 39, a_rt_umnt, 0) == 0);
+    long a_rm_s1[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_etc_sym", 0, 0, 0, 0 };
+    long a_rm_s2[6] = { AT_FDCWD, (long)(uintptr_t)"/tmp/rt_ro_sym", 0, 0, 0, 0 };
+    ayana_engine_syscall(&t, 35, a_rm_s1, 0);
+    ayana_engine_syscall(&t, 35, a_rm_s2, 0);
+
     /* execve on directory returns -EACCES (exact Linux parity). */
     long lin_exec_dir = linux_raw(__NR_execve, (long)rootdir, 0, 0, 0, 0, 0);
     check("diff: real Linux execve(dir) returns EACCES or EFAULT",

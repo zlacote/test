@@ -7,6 +7,7 @@
 #include "ayana/util.h"
 
 #define E_NOENT       2
+#define E_BADF        9
 #define E_NOMEM       12
 #define E_ACCES       13
 #define E_BUSY        16
@@ -15,8 +16,10 @@
 #define E_ROFS        30
 #define E_NAMETOOLONG 36
 #define E_NOSYS       38
+#define E_LOOP        40
 
 #define AT_FDCWD_V     -100L
+#define AT_FDCWD_I32   (-100)
 #define O_WRONLY_V     1ULL
 #define O_RDWR_V       2ULL
 #define O_CREAT_V      0100ULL
@@ -153,7 +156,9 @@ long ayana_mount_add(struct ayana_mount_table *mt,
   return 0;
 }
 
-long ayana_mount_remove(struct ayana_mount_table *mt, const char *vprefix) {
+long ayana_mount_remove_ex(struct ayana_mount_table *mt, const char *vprefix,
+                           int32_t *out_dir_fd) {
+  if (out_dir_fd) *out_dir_fd = -1;
   if (!mt || !vprefix || vprefix[0] != '/') return -E_INVAL;
   size_t vlen = trim_len(vprefix, AYANA_MOUNT_VPREFIX_MAX - 1u);
   if (vlen == 1u && vprefix[0] == '/') return -E_BUSY;
@@ -163,11 +168,10 @@ long ayana_mount_remove(struct ayana_mount_table *mt, const char *vprefix) {
     if (mt->rows[i].active &&
         ayana_strlen(mt->rows[i].vprefix) == vlen &&
         ayana_memcmp(mt->rows[i].vprefix, vprefix, vlen) == 0) {
+      int32_t old_fd = mt->rows[i].dir_fd;
       mt->rows[i].active = 0u;
       mt->rows[i].dir_fd = -1;
       if (mt->count > 0u) mt->count--;
-      /* Recompute the runtime-mount flag: it gates absolute-symlink refinement,
-       * so a stale 1 after umount2 would let symlinks escape the rootfs. */
       uint32_t any_runtime = 0u;
       for (uint32_t j = 0; j < AYANA_MAX_MOUNTS; j++) {
         if (mt->rows[j].active && (mt->rows[j].flags & AYANA_MNT_F_RUNTIME) != 0u) {
@@ -177,11 +181,16 @@ long ayana_mount_remove(struct ayana_mount_table *mt, const char *vprefix) {
       }
       mt->has_runtime_mounts = any_runtime;
       mnt_unlock(mt);
+      if (out_dir_fd) *out_dir_fd = old_fd;
       return 0;
     }
   }
   mnt_unlock(mt);
   return -E_INVAL;
+}
+
+long ayana_mount_remove(struct ayana_mount_table *mt, const char *vprefix) {
+  return ayana_mount_remove_ex(mt, vprefix, NULL);
 }
 
 int ayana_mount_is_mountpoint(const struct ayana_mount_table *mt, const char *norm_vpath) {
@@ -418,17 +427,22 @@ static long query_dirfd_virtual(const struct ayana_mount_table *mt,
                                 struct ayana_mount_scratch *sc,
                                 ayana_gate_fn gate,
                                 const struct ayana_mount_syscalls *nrs) {
+  /* Sign-extend 32-bit int dirfd: on aarch64, callers passing int AT_FDCWD via
+   * ldr w0 leave bits 32..63 zero (0x00000000ffffff9c instead of -100L). */
+  int32_t dfd = (int32_t)dirfd;
   long n = 0;
-  if (dirfd == AT_FDCWD_V) {
+  if (dfd == AT_FDCWD_I32) {
     n = gate(nrs->nr_getcwd, (long)(uintptr_t)sc->real, (long)sizeof(sc->real), 0, 0, 0, 0);
     if (n <= 1) return -E_NOENT;
     n--;
+  } else if (dfd < 0) {
+    return -E_BADF;
   } else {
     char fdp[32];
-    fmt_proc_self_fd(dirfd, fdp);
+    fmt_proc_self_fd((long)dfd, fdp);
     n = gate(nrs->nr_readlinkat, AT_FDCWD_V, (long)(uintptr_t)fdp,
              (long)(uintptr_t)sc->real, (long)(sizeof(sc->real) - 1u), 0, 0);
-    if (n <= 0) return n < 0 ? n : -E_NOENT;
+    if (n <= 0) return n < 0 ? n : -E_BADF;
     sc->real[n] = '\0';
   }
   return ayana_mount_unmap_real(mt, sc->real, (uint32_t)n, sc->cwd, sizeof(sc->cwd));
@@ -476,15 +490,85 @@ static long open_opath_in_root(int32_t root_fd, const char *rel,
   return rn;
 }
 
+/* Component-by-component virtual symlink resolver used whenever runtime mounts
+ * are active (execution-model 4.6). Resolves symlinks strictly inside the
+ * container mount table (never touching sc->tmp) so absolute symlinks stay
+ * confined to rootfs and symlinks crossing into/out of runtime mounts land on
+ * the right mount row and inherit its flags (e.g. MS_RDONLY). */
+static int refine_with_runtime_mounts(const struct ayana_mount_table *mt,
+                                      struct ayana_mount_match *m,
+                                      int nofollow,
+                                      struct ayana_mount_scratch *sc,
+                                      ayana_gate_fn gate,
+                                      const struct ayana_mount_syscalls *nrs) {
+  uint32_t hops = 0u;
+  size_t pos = 1u;
+
+  while (sc->virt[pos] != '\0') {
+    while (sc->virt[pos] == '/') pos++;
+    if (sc->virt[pos] == '\0') break;
+
+    size_t comp_start = pos;
+    while (sc->virt[pos] != '\0' && sc->virt[pos] != '/') pos++;
+    size_t comp_end = pos;
+    int is_last = (sc->virt[comp_end] == '\0') ? 1 : 0;
+
+    if (is_last && nofollow) break;
+
+    char saved = sc->virt[comp_end];
+    sc->virt[comp_end] = '\0';
+    struct ayana_mount_match cm;
+    int rc = ayana_mount_resolve_abs(mt, sc->virt, sc->real, sizeof(sc->real), &cm);
+    sc->virt[comp_end] = saved;
+    if (rc <= 0) break;
+
+    long rn = gate(nrs->nr_readlinkat, AT_FDCWD_V, (long)(uintptr_t)sc->real,
+                   (long)(uintptr_t)sc->cwd, (long)(sizeof(sc->cwd) - 1u), 0, 0);
+    if (rn <= 0) continue; /* not a symlink or non-existent leaf */
+
+    if (++hops > 40u) return -E_LOOP;
+    sc->cwd[rn] = '\0';
+
+    /* Combine symlink target (in sc->cwd) + unconsumed tail (sc->virt + comp_end)
+     * into sc->real, then normalize back into sc->virt without buffer aliasing. */
+    size_t tail_len = ayana_strlen(sc->virt + comp_end);
+    if ((size_t)rn + tail_len + 1u > sizeof(sc->real)) return -E_NAMETOOLONG;
+    ayana_memcpy(sc->real, sc->cwd, (size_t)rn);
+    ayana_memcpy(sc->real + rn, sc->virt + comp_end, tail_len + 1u);
+
+    if (sc->real[0] == '/') {
+      long nr = ayana_mount_normalize(sc->real, "/", mt->chroot_prefix,
+                                      sc->virt, sizeof(sc->virt));
+      if (nr < 0) return (int)nr;
+    } else {
+      size_t plen = (comp_start > 1u) ? (comp_start - 1u) : 1u;
+      if (plen >= sizeof(sc->cwd)) return -E_NAMETOOLONG;
+      ayana_memcpy(sc->cwd, sc->virt, plen);
+      sc->cwd[plen] = '\0';
+      long nr = ayana_mount_normalize(sc->real, sc->cwd, mt->chroot_prefix,
+                                      sc->virt, sizeof(sc->virt));
+      if (nr < 0) return (int)nr;
+    }
+    pos = 1u;
+  }
+
+  int frc = ayana_mount_resolve_abs(mt, sc->virt, sc->real, sizeof(sc->real), m);
+  return (frc > 0) ? 1 : frc;
+}
+
 int ayana_mount_refine_real(const struct ayana_mount_table *mt,
-                            const struct ayana_mount_match *m,
+                            struct ayana_mount_match *m,
                             int nofollow,
                             struct ayana_mount_scratch *sc,
                             ayana_gate_fn gate,
                             const struct ayana_mount_syscalls *nrs) {
   if (!mt || !mt->active_ns || !m || !sc || !gate || !nrs) return 0;
-  if (m->kind != AYANA_MNT_DIR || !m->is_root || m->dir_fd < 0 ||
-      mt->has_runtime_mounts || nrs->nr_openat2 <= 0) {
+
+  if (mt->has_runtime_mounts) {
+    return refine_with_runtime_mounts(mt, m, nofollow, sc, gate, nrs);
+  }
+
+  if (m->kind != AYANA_MNT_DIR || !m->is_root || m->dir_fd < 0 || nrs->nr_openat2 <= 0) {
     return 0;
   }
   const char *rel = sc->virt;
@@ -514,15 +598,14 @@ int ayana_mount_refine_real(const struct ayana_mount_table *mt,
   size_t blen = rlen - slash;
   if (plen == 0u || blen == 0u || plen >= sizeof(sc->cwd)) return 0;
 
-  /* Copy parent relative path into sc->cwd temporarily? Wait: open_opath writes to out_buf,
-   * so place parent relative path into sc->real tail or copy into sc->cwd and read into sc->real! */
+  /* Stage parent relative path in sc->cwd; open_opath_in_root writes resolved
+   * real parent path directly into sc->real, then we append the leaf component. */
   ayana_memcpy(sc->cwd, rel, plen);
   sc->cwd[plen] = '\0';
 
   long prn = open_opath_in_root(m->dir_fd, sc->cwd, O_DIRECTORY_V,
                                 sc->real, sizeof(sc->real), gate, nrs);
   if (prn <= 0) {
-    /* Restore sc->real via normal prefix join on failure. */
     ayana_mount_resolve_abs(mt, sc->virt, sc->real, sizeof(sc->real), NULL);
     return 0;
   }
@@ -544,15 +627,25 @@ long ayana_mount_open(const struct ayana_mount_table *mt,
                       struct ayana_mount_scratch *sc,
                       ayana_gate_fn gate,
                       const struct ayana_mount_syscalls *nrs) {
+  long norm_dfd = (long)(int32_t)dirfd;
   if (!mt || !mt->active_ns) {
-    return gate(nrs->nr_openat, dirfd, (long)(uintptr_t)raw_path,
+    return gate(nrs->nr_openat, norm_dfd, (long)(uintptr_t)raw_path,
                 (long)flags, (long)mode, 0, 0);
   }
   if (!sc) return -E_NOMEM;
 
   struct ayana_mount_match m;
-  int rc = ayana_mount_resolve_at(mt, dirfd, raw_path, sc, &m, gate, nrs);
+  int rc = ayana_mount_resolve_at(mt, norm_dfd, raw_path, sc, &m, gate, nrs);
   if (rc < 0) return rc;
+
+  /* When runtime mounts exist, resolve symlinks across the mount table so
+   * absolute symlinks cannot escape rootfs and symlinks targeting runtime mounts
+   * land on the right mount row (including MS_RDONLY enforcement). */
+  if (mt->has_runtime_mounts) {
+    int nf = ((flags & O_NOFOLLOW_V) != 0ULL) ? 1 : 0;
+    int rrc = refine_with_runtime_mounts(mt, &m, nf, sc, gate, nrs);
+    if (rrc < 0) return rrc;
+  }
 
   if ((m.flags & AYANA_MNT_F_RDONLY) != 0u &&
       (flags & (O_WRONLY_V | O_RDWR_V | O_CREAT_V | O_TRUNC_V)) != 0ULL) {
