@@ -24,18 +24,16 @@ static inline uint64_t ayana_align_down(uint64_t v, uint64_t align) {
   return v & ~(align - 1ULL);
 }
 
-/* Strip arm64 top-byte-ignore tag when comparing user addresses (4.8). */
 static inline uint64_t ayana_strip_tag(uint64_t addr) {
   return addr & 0x00ffffffffffffffULL;
 }
 
-/* Check whether [addr, addr + len) overlaps [win_base, win_base + win_size). */
 static inline int ayana_overlaps_window(uint64_t addr, uint64_t len,
                                         uint64_t win_base, uint64_t win_size) {
   if (win_size == 0u || len == 0u) return 0;
   uint64_t a = ayana_strip_tag(addr);
   uint64_t b = a + len;
-  if (b < a) return 1; /* wrap-around touches everything above a */
+  if (b < a) return 1;
   uint64_t w_end = win_base + win_size;
   return (a < w_end && b > win_base) ? 1 : 0;
 }

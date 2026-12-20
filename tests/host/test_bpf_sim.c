@@ -51,24 +51,60 @@ static uint32_t read_u32_le(const struct ayana_seccomp_data *d, uint32_t off) {
 
 static uint32_t run_bpf(const struct ayana_sock_filter *prog, uint32_t len,
                         const struct ayana_seccomp_data *data) {
-  uint32_t acc = 0, pc = 0, steps = 0;
+  uint32_t acc = 0;
+  uint32_t pc = 0;
+  uint32_t steps = 0;
+
   while (pc < len) {
-    if (++steps > len + 1u) { g_failures++; return 0; }
+    if (++steps > len + 1u) {
+      fprintf(stderr, "  FAIL bpf_vm: step limit exceeded\n");
+      g_failures++;
+      return 0;
+    }
     const struct ayana_sock_filter *in = &prog[pc];
     uint16_t cls = in->code & 0x07u;
-    if (cls == AYANA_BPF_RET) return in->k;
-    if (cls == AYANA_BPF_LD) { acc = read_u32_le(data, in->k); pc++; }
-    else if (cls == AYANA_BPF_ALU) { acc &= in->k; pc++; }
-    else if (cls == AYANA_BPF_JMP) {
+    if (cls == AYANA_BPF_RET) {
+      return in->k;
+    } else if (cls == AYANA_BPF_LD) {
+      if (in->code != (AYANA_BPF_LD | AYANA_BPF_W | AYANA_BPF_ABS)) {
+        fprintf(stderr, "  FAIL bpf_vm: unsupported LD code 0x%x\n", in->code);
+        g_failures++;
+        return 0;
+      }
+      acc = read_u32_le(data, in->k);
+      pc++;
+    } else if (cls == AYANA_BPF_ALU) {
+      if (in->code != (AYANA_BPF_ALU | AYANA_BPF_AND | AYANA_BPF_K)) {
+        fprintf(stderr, "  FAIL bpf_vm: unsupported ALU code 0x%x\n", in->code);
+        g_failures++;
+        return 0;
+      }
+      acc &= in->k;
+      pc++;
+    } else if (cls == AYANA_BPF_JMP) {
       uint16_t op = in->code & 0xf0u;
-      if (op == AYANA_BPF_JA) pc += 1u + in->k;
-      else if (op == AYANA_BPF_JEQ) pc += 1u + ((acc == in->k) ? in->jt : in->jf);
-      else if (op == AYANA_BPF_JGT) pc += 1u + ((acc > in->k) ? in->jt : in->jf);
-      else if (op == AYANA_BPF_JGE) pc += 1u + ((acc >= in->k) ? in->jt : in->jf);
-      else if (op == AYANA_BPF_JSET) pc += 1u + (((acc & in->k) != 0u) ? in->jt : in->jf);
-      else { g_failures++; return 0; }
-    } else { g_failures++; return 0; }
+      if (op == AYANA_BPF_JA) {
+        pc += 1u + in->k;
+      } else if (op == AYANA_BPF_JEQ) {
+        pc += 1u + ((acc == in->k) ? in->jt : in->jf);
+      } else if (op == AYANA_BPF_JGT) {
+        pc += 1u + ((acc > in->k) ? in->jt : in->jf);
+      } else if (op == AYANA_BPF_JGE) {
+        pc += 1u + ((acc >= in->k) ? in->jt : in->jf);
+      } else if (op == AYANA_BPF_JSET) {
+        pc += 1u + (((acc & in->k) != 0u) ? in->jt : in->jf);
+      } else {
+        fprintf(stderr, "  FAIL bpf_vm: unsupported JMP op 0x%x\n", op);
+        g_failures++;
+        return 0;
+      }
+    } else {
+      fprintf(stderr, "  FAIL bpf_vm: unsupported class 0x%x\n", cls);
+      g_failures++;
+      return 0;
+    }
   }
+  fprintf(stderr, "  FAIL bpf_vm: fell off end of program\n");
   g_failures++;
   return 0;
 }
@@ -192,13 +228,14 @@ int test_bpf_sim_run(void) {
   d.instruction_pointer = cfg.gate64_lo;
   check_eq("unknown arch trapped", run_bpf(prog, (uint32_t)len, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
 
-  /* 5. Census bitmap with singletons + contiguous range coalescing + dedup. */
+  /* 5. Census bitmap: singletons (124, 278) + ranges (289..290, 295..423) + dedup (56, 451). */
   struct ayana_syscall_mask census;
   ayana_mask_zero(&census);
   ayana_mask_set(&census, 56u);  /* already ENGINE -> deduplicated */
   ayana_mask_set(&census, 451u); /* already DESC -> deduplicated in BPF */
-  ayana_mask_set(&census, 278u); /* UNTRAPPED -> singleton */
-  ayana_mask_set(&census, 289u); /* UNTRAPPED -> range 289..290 */
+  ayana_mask_set(&census, 124u); /* sched_yield (UNTRAPPED) -> singleton */
+  ayana_mask_set(&census, 278u); /* getrandom (UNTRAPPED) -> singleton */
+  ayana_mask_set(&census, 289u); /* pkey_alloc..pkey_free -> range 289..290 */
   ayana_mask_set(&census, 290u);
   for (uint32_t r = 295u; r <= 423u; r++) ayana_mask_set(&census, r);
 
@@ -208,21 +245,23 @@ int test_bpf_sim_run(void) {
   int len2 = ayana_filter_build(&cfg, prog, 512);
   check_eq("census build ok", len2 > 0 ? 1u : 0u, 1u);
   if (len2 > 0) {
-    check_eq("census range coalescing len", (uint32_t)len2, (uint32_t)(len - 4 + 8));
+    /* 2 singletons (2+2) + 2 ranges (3+3) = +10 insns, -4 for arm32 gate = len + 6. */
+    check_eq("census range coalescing len", (uint32_t)len2, (uint32_t)(len - 4 + 10));
     verify_bpf_structure(prog, (uint32_t)len2);
 
     memset(&d, 0, sizeof(d));
     d.arch = AYANA_AUDIT_ARCH_AARCH64;
     d.instruction_pointer = 0x5500001234ULL;
-    d.nr = 278; check_eq("census 278", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 289; check_eq("census 289", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 290; check_eq("census 290", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 295; check_eq("census 295", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 350; check_eq("census 350", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 423; check_eq("census 423", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
-    d.nr = 56;  check_eq("census 56 keeps ENGINE", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
-    d.nr = 451; check_eq("census 451 keeps DESC", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_DESC);
-    d.nr = 124; check_eq("non-census 124 allow", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_ALLOW);
+    d.nr = 124; check_eq("census sched_yield", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 278; check_eq("census getrandom",   run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 289; check_eq("census 289",         run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 290; check_eq("census 290",         run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 295; check_eq("census 295",         run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 350; check_eq("census hole 350",    run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 423; check_eq("census 423",         run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
+    d.nr = 56;  check_eq("census openat keeps ENGINE tag", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
+    d.nr = 451; check_eq("census 451 keeps DESC",          run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_TRAP | AYANA_TAG_DESC);
+    d.nr = 168; check_eq("non-census getcpu allow",        run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_ALLOW);
 
     d.instruction_pointer = cfg.gate64_lo;
     d.nr = 278; check_eq("census gate still allowed", run_bpf(prog, (uint32_t)len2, &d), AYANA_SECCOMP_RET_ALLOW);

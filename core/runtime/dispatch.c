@@ -1,8 +1,5 @@
 /*
  * Freestanding per-process dispatch table computation (execution-model 4.8, 4.9).
- *
- * Driven solely by the generated syscall description table, process condition
- * flags, and per-device platform census bitmap (principle 7).
  */
 #include "ayana/dispatch.h"
 #include "syscall_table_gen.h"
@@ -12,8 +9,6 @@ enum ayana_dispatch_kind ayana_dispatch_base_route(
     const struct ayana_syscall_mask *platform_blocked) {
   if (nr >= AYANA_MAX_SYSCALL_NR) return AYANA_DISP_DIRECT;
 
-  /* Never forward a platform-killed syscall straight to the kernel gate;
-   * Android's seccomp filter kills blocked syscalls regardless of IP. */
   if (platform_blocked && ayana_mask_test(platform_blocked, nr)) {
     return AYANA_DISP_ENGINE;
   }
@@ -47,7 +42,6 @@ enum ayana_dispatch_kind ayana_dispatch_base_route(
     return AYANA_DISP_ENGINE;
   }
 
-  /* AYANA_SC_DESC: descriptor syscall. */
   if (cond_flags & AYANA_COND_VFD) return AYANA_DISP_ENGINE;
 
   if (f & AYANA_SCF_VFD_POLL) {

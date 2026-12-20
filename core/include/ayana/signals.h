@@ -1,14 +1,5 @@
 /*
  * Signal virtualization (execution-model 4.4, decisions B4, B6, B24, F3, F5, F6).
- *
- * Manages:
- *   - Per-process virtual signal dispositions (signals 1..64), hiding runtime
- *     handlers and trampolines from rt_sigaction queries.
- *   - Per-thread virtual signal mask, virtual sigaltstack, and deferred
- *     asynchronous signal queue while executing inside the runtime.
- *   - Exact Linux aarch64 rt_sigframe layout and frame builder so program
- *     handlers run on the program's stack/altstack after leaving the runtime,
- *     with edits to ucontext registers/pc/sigmask taking effect on return.
  */
 #ifndef AYANA_SIGNALS_H
 #define AYANA_SIGNALS_H
@@ -64,7 +55,7 @@
 #define AYANA_SIG_UNBLOCK  1
 #define AYANA_SIG_SETMASK  2
 
-#define AYANA_SIGFRAME_MAGIC 0x4159534652414d45ULL /* "AYSFRAME" */
+#define AYANA_SIGFRAME_MAGIC 0x4159534652414d45ULL
 #define AYANA_DEFERRED_CAP   16u
 
 static inline uint64_t ayana_sig_bit(int sig) {
@@ -72,15 +63,12 @@ static inline uint64_t ayana_sig_bit(int sig) {
   return 1ULL << (uint32_t)(sig - 1);
 }
 
-/* Signals the runtime must never allow the program to block or replace in the
- * real kernel (SIGSYS for interception, SIGSEGV/SIGBUS for guarded copies). */
 #define AYANA_SIG_PROTECTED_MASK \
   ((1ULL << (AYANA_SIGSYS - 1)) | (1ULL << (AYANA_SIGSEGV - 1)) | (1ULL << (AYANA_SIGBUS - 1)))
 
 #define AYANA_SIG_UNCATCHABLE_MASK \
   ((1ULL << (AYANA_SIGKILL - 1)) | (1ULL << (AYANA_SIGSTOP - 1)))
 
-/* Exact kernel rt_sigaction struct on 64-bit Linux (32 bytes). */
 struct ayana_ksigaction {
   uint64_t handler;
   uint64_t flags;
@@ -88,7 +76,6 @@ struct ayana_ksigaction {
   uint64_t mask;
 };
 
-/* Exact kernel stack_t on 64-bit Linux (24 bytes). */
 struct ayana_stack_t {
   uint64_t ss_sp;
   int32_t  ss_flags;
@@ -96,7 +83,6 @@ struct ayana_stack_t {
   uint64_t ss_size;
 };
 
-/* Exact Linux 128-byte siginfo_t container (architecture-neutral raw storage). */
 struct ayana_siginfo_raw {
   int32_t  si_signo;
   int32_t  si_errno;
@@ -105,7 +91,6 @@ struct ayana_siginfo_raw {
   uint8_t  fields[112];
 };
 
-/* Exact Linux aarch64 sigcontext / ucontext_t offsets (section 4.4). */
 #define AYANA_AARCH64_UC_FLAGS_OFF      0u
 #define AYANA_AARCH64_UC_LINK_OFF       8u
 #define AYANA_AARCH64_UC_STACK_OFF      16u
@@ -117,23 +102,20 @@ struct ayana_siginfo_raw {
 #define AYANA_AARCH64_UC_PSTATE_OFF     448u
 #define AYANA_AARCH64_UC_RESERVED_OFF   464u
 #define AYANA_AARCH64_UC_SIZE           4560u
-#define AYANA_AARCH64_RT_SIGFRAME_SIZE  (128u + AYANA_AARCH64_UC_SIZE) /* 4688 = 0x1250 */
-#define AYANA_AARCH64_PROG_FRAME_SIZE   (AYANA_AARCH64_RT_SIGFRAME_SIZE + 16u) /* 4704 = 0x1260 */
+#define AYANA_AARCH64_RT_SIGFRAME_SIZE  (128u + AYANA_AARCH64_UC_SIZE)
+#define AYANA_AARCH64_PROG_FRAME_SIZE   (AYANA_AARCH64_RT_SIGFRAME_SIZE + 16u)
 
-/* Per-process virtual signal disposition table. */
 struct ayana_sig_table {
   uint32_t lock;
-  struct ayana_ksigaction actions[AYANA_NSIG]; /* index = sig - 1 */
+  struct ayana_ksigaction actions[AYANA_NSIG];
 };
 
-/* One deferred asynchronous signal recorded while in_runtime != 0. */
 struct ayana_deferred_sig {
   int32_t sig;
   uint32_t pad;
   struct ayana_siginfo_raw info;
 };
 
-/* Per-thread virtual signal state (embedded in struct ayana_thread_slot). */
 struct ayana_thread_sig_state {
   uint64_t virt_mask;
   struct ayana_stack_t virt_altstack;
@@ -154,13 +136,8 @@ _Static_assert((AYANA_AARCH64_PROG_FRAME_SIZE & 15u) == 0u, "prog frame 16B alig
 
 void ayana_sig_table_init(struct ayana_sig_table *tbl);
 void ayana_sig_thread_init(struct ayana_thread_sig_state *ts);
+int  ayana_sig_default_ignored(int sig);
 
-/* Returns 1 if default action for `sig` is to ignore (SIGCHLD, SIGURG, SIGWINCH). */
-int ayana_sig_default_ignored(int sig);
-
-/* Virtual rt_sigaction(sig, act, oact, sigsetsize).
- * `trampoline_addr` is installed in the real kernel for non-protected signals
- * when the program sets a handler. */
 long ayana_sig_rt_sigaction(struct ayana_thread *t,
                             struct ayana_sig_table *tbl,
                             int sig,
@@ -170,7 +147,6 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
                             uint64_t trampoline_addr,
                             long nr_rt_sigaction);
 
-/* Virtual rt_sigprocmask(how, set, oset, sigsetsize). */
 long ayana_sig_rt_sigprocmask(struct ayana_thread *t,
                               struct ayana_thread_sig_state *ts,
                               int how,
@@ -179,50 +155,33 @@ long ayana_sig_rt_sigprocmask(struct ayana_thread *t,
                               uint64_t sigsetsize,
                               long nr_rt_sigprocmask);
 
-/* Virtual rt_sigpending(set, sigsetsize): merges kernel pending + deferred queue. */
 long ayana_sig_rt_sigpending(struct ayana_thread *t,
                              const struct ayana_thread_sig_state *ts,
                              void *user_set,
                              uint64_t sigsetsize,
                              long nr_rt_sigpending);
 
-/* Virtual sigaltstack(ss, oss) checked against interrupted `user_sp`. */
 long ayana_sig_sigaltstack(struct ayana_thread *t,
                            struct ayana_thread_sig_state *ts,
                            const void *user_ss,
                            void *user_oss,
                            uint64_t user_sp);
 
-/* Queue an asynchronous signal while `in_runtime != 0`; increments
- * header->pending_exit_work atomically. Returns 1 if queued, 0 if full. */
 int ayana_sig_defer_push(struct ayana_thread_sig_state *ts,
                          struct ayana_header_page *hdr,
                          int sig,
                          const struct ayana_siginfo_raw *info);
 
-/* Pop the next unblocked deferred signal from `ts`. Returns 1 if popped. */
 int ayana_sig_defer_pop_unblocked(struct ayana_thread_sig_state *ts,
                                   struct ayana_header_page *hdr,
                                   struct ayana_deferred_sig *out);
 
-/* Build a virtual SIGSYS siginfo_t for SECCOMP_RET_TRAP (SYS_SECCOMP = 1). */
 void ayana_sig_fill_seccomp_siginfo(struct ayana_siginfo_raw *out,
                                     int32_t syscall_nr,
                                     uint32_t arch,
                                     uint64_t call_addr,
                                     uint32_t trap_data);
 
-/* Build the program's exact Linux aarch64 rt_sigframe on the program's stack
- * (or virtual sigaltstack) via guarded copy_to_user, update virtual mask and
- * SA_RESETHAND, and rewrite `kernel_uc` so returning from the current kernel
- * signal handler enters the program's handler cleanly with zero runtime stack
- * held.
- *
- * Returns:
- *   1 if frame was built and `kernel_uc` rewritten to enter program handler
- *   0 if signal is ignored (or SIG_DFL is ignore)
- *  -1 if signal should take fatal default action (SIG_DFL fatal or stack EFAULT)
- */
 int ayana_sig_deliver_aarch64(struct ayana_thread *t,
                               struct ayana_sig_table *tbl,
                               struct ayana_thread_sig_state *ts,

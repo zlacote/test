@@ -76,10 +76,7 @@ uint64_t ayana_brk_set(struct ayana_brk_state *b,
                   (long)(AYANA_MAP_PRIVATE | AYANA_MAP_ANONYMOUS | AYANA_MAP_FIXED_NOREPLACE),
                   -1L, 0L);
     if ((uint64_t)r != b->mapped_end) {
-      /* On older kernels without MAP_FIXED_NOREPLACE, kernel may map elsewhere. */
-      if (r >= 0 || r < -4095L) {
-        gate(nr_munmap, r, (long)grow, 0, 0, 0, 0);
-      }
+      if (r >= 0 || r < -4095L) gate(nr_munmap, r, (long)grow, 0, 0, 0, 0);
       brk_unlock(b);
       return cur;
     }
@@ -90,17 +87,13 @@ uint64_t ayana_brk_set(struct ayana_brk_state *b,
   }
 
   if (req < cur) {
-    /* Shrinking: unmap whole freed tail pages and zero remainder of last kept page
-     * so re-expanding returns zeroed bytes as Linux guarantees. */
     if (new_page_end < b->mapped_end) {
       gate(nr_munmap, (long)new_page_end, (long)(b->mapped_end - new_page_end), 0, 0, 0, 0);
       b->mapped_end = new_page_end;
     }
     if (req < b->mapped_end) {
       uint64_t zero_end = (cur < b->mapped_end) ? cur : b->mapped_end;
-      if (zero_end > req) {
-        ayana_memset((void *)(uintptr_t)req, 0, (size_t)(zero_end - req));
-      }
+      if (zero_end > req) ayana_memset((void *)(uintptr_t)req, 0, (size_t)(zero_end - req));
     }
   }
 

@@ -1,9 +1,5 @@
 /*
  * Host & on-device test for Ayana's per-process dispatch table routing.
- *
- * Verifies every condition flag (VFD, TRACKED_FD, PROG_FILTER, NOFILE_LIMIT,
- * PID_TRANS, STOPPABLE, TIME_OFFSET, SNAPSHOT_WATCH), per-device census
- * bitmap overrides, incremental atomic updates, base_route, and doorbell.
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -53,7 +49,6 @@ int test_dispatch_run(void) {
       .prog_seccomp = 0x7f00001500ULL,
   };
 
-  /* 1. Default steady-state process (virtual RLIMIT_NOFILE active, no VFD). */
   uint32_t def = AYANA_COND_NOFILE_LIMIT;
   expect_route("read default",        63,  def, NULL, AYANA_DISP_DIRECT);
   expect_route("write default",       64,  def, NULL, AYANA_DISP_DIRECT);
@@ -107,13 +102,12 @@ int test_dispatch_run(void) {
   expect_route("mmap engine",         222, def, NULL, AYANA_DISP_ENGINE);
   expect_route("rt_sigaction eng",    134, def, NULL, AYANA_DISP_ENGINE);
 
-  /* 2. Per-device census bitmap forces platform-killed syscalls to ENGINE. */
   struct ayana_syscall_mask census;
   ayana_mask_zero(&census);
-  ayana_mask_set(&census, 289u); /* pkey_alloc (UNTRAPPED) */
-  ayana_mask_set(&census, 292u); /* io_pgetevents (DESC/VFD_POLL) */
-  ayana_mask_set(&census, 451u); /* cachestat (DESC/PURE_IO) */
-  ayana_mask_set(&census, 455u); /* futex_wait (ENGINE/WAIT_ONLY) */
+  ayana_mask_set(&census, 289u);
+  ayana_mask_set(&census, 292u);
+  ayana_mask_set(&census, 451u);
+  ayana_mask_set(&census, 455u);
   expect_route("census pkey_alloc->ENG",    289, def, &census, AYANA_DISP_ENGINE);
   expect_route("census io_pgetevents->ENG", 292, def, &census, AYANA_DISP_ENGINE);
   expect_route("census cachestat->ENG",     451, def, &census, AYANA_DISP_ENGINE);
@@ -122,7 +116,6 @@ int test_dispatch_run(void) {
   expect_route("census + prog_filter",      451, def | AYANA_COND_PROG_FILTER, &census, AYANA_DISP_PROG_SECCOMP);
   expect_route("census 289 + prog_filter",  289, def | AYANA_COND_PROG_FILTER, &census, AYANA_DISP_PROG_SECCOMP);
 
-  /* 3. Virtual descriptor active: every DESC syscall routes to ENGINE. */
   uint32_t vfd = def | AYANA_COND_VFD;
   for (uint32_t nr = 0; nr < AYANA_MAX_SYSCALL_NR; nr++) {
     if (ayana_syscalls_aarch64[nr].valid &&
@@ -132,14 +125,12 @@ int test_dispatch_run(void) {
   }
   expect_route("vfd keeps getrandom direct", 278, vfd, NULL, AYANA_DISP_DIRECT);
 
-  /* 4. Tracked hard-link/O_TMPFILE fd: DESC_MGMT switches to ENGINE, PURE_IO stays DIRECT. */
   uint32_t trk = def | AYANA_COND_TRACKED_FD;
   expect_route("tracked close->engine",  57,  trk, NULL, AYANA_DISP_ENGINE);
   expect_route("tracked dup->engine",    23,  trk, NULL, AYANA_DISP_ENGINE);
   expect_route("tracked fcntl->engine",  25,  trk, NULL, AYANA_DISP_ENGINE);
   expect_route("tracked read stays dir", 63,  trk, NULL, AYANA_DISP_DIRECT);
 
-  /* 5. Translated PIDs: fcntl, ioctl, futex switch to ENGINE; read/close stay fast. */
   uint32_t pidt = def | AYANA_COND_PID_TRANS;
   expect_route("pid_trans fcntl",      25,  pidt, NULL, AYANA_DISP_ENGINE);
   expect_route("pid_trans ioctl",      29,  pidt, NULL, AYANA_DISP_ENGINE);
@@ -147,7 +138,6 @@ int test_dispatch_run(void) {
   expect_route("pid_trans read dir",   63,  pidt, NULL, AYANA_DISP_DIRECT);
   expect_route("pid_trans close mgmt", 57,  pidt, NULL, AYANA_DISP_DESC_MGMT);
 
-  /* 6. Stoppable (snapshots / cgroup freeze): waits switch to ENGINE, read stays DIRECT. */
   uint32_t stp = def | AYANA_COND_STOPPABLE;
   expect_route("stoppable epoll_pwait",  22,  stp, NULL, AYANA_DISP_ENGINE);
   expect_route("stoppable epoll_pwait2", 441, stp, NULL, AYANA_DISP_ENGINE);
@@ -159,7 +149,6 @@ int test_dispatch_run(void) {
   expect_route("stoppable futex_wait",   455, stp, NULL, AYANA_DISP_ENGINE);
   expect_route("stoppable read stays",   63,  stp, NULL, AYANA_DISP_DIRECT);
 
-  /* 7. Time namespace offset != 0. */
   uint32_t tim = def | AYANA_COND_TIME_OFFSET;
   expect_route("time clock_gettime",   113, tim, NULL, AYANA_DISP_ENGINE);
   expect_route("time gettimeofday",    169, tim, NULL, AYANA_DISP_ENGINE);
@@ -167,7 +156,6 @@ int test_dispatch_run(void) {
   expect_route("time timerfd_settime", 86,  tim, NULL, AYANA_DISP_ENGINE);
   expect_route("time read stays",      63,  tim, NULL, AYANA_DISP_DIRECT);
 
-  /* 8. Program seccomp filter installed (B9). */
   uint32_t pf = def | AYANA_COND_PROG_FILTER;
   expect_route("prog_filter read",      63,  pf, NULL, AYANA_DISP_PROG_SECCOMP);
   expect_route("prog_filter openat",    56,  pf, NULL, AYANA_DISP_PROG_SECCOMP);
@@ -182,9 +170,7 @@ int test_dispatch_run(void) {
     g_failures++;
   }
 
-  /* 9. Incremental update equivalence across condition changes (with and without census). */
-  uint64_t live[AYANA_MAX_SYSCALL_NR];
-  uint64_t ref[AYANA_MAX_SYSCALL_NR];
+  uint64_t live[AYANA_MAX_SYSCALL_NR], ref[AYANA_MAX_SYSCALL_NR];
   static const uint32_t seq[] = {
       0u,
       AYANA_COND_NOFILE_LIMIT,
@@ -207,16 +193,12 @@ int test_dispatch_run(void) {
     expect_table_eq("incremental update (census) == full fill", live, ref);
   }
 
-  /* 10. Doorbell table fills every slot with doorbell_entry. */
   uint64_t bell[AYANA_MAX_SYSCALL_NR];
   uint64_t bell_addr = 0x7f00001600ULL;
   ayana_dispatch_fill_doorbell(bell, bell_addr);
   for (uint32_t nr = 0; nr < AYANA_MAX_SYSCALL_NR; nr++) {
     g_checks++;
-    if (bell[nr] != bell_addr) {
-      g_failures++;
-      break;
-    }
+    if (bell[nr] != bell_addr) { g_failures++; break; }
   }
 
   printf("  dispatch: %d checks, %d failures\n", g_checks, g_failures);

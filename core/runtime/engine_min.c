@@ -1,19 +1,5 @@
 /*
  * Milestone 1, Step 2b engine implementation behind core/include/ayana/engine.h.
- *
- * Implements:
- *   - Platform-blocked syscall handling (census mask + ENOSYS fallbacks)
- *   - Virtual brk emulation (decision B25)
- *   - Virtual RLIMIT_NOFILE & reserved descriptor protection (B13, B23)
- *   - Runtime window protection on fixed/explicit memory operations (B22)
- *   - Guarded copy_from_user / copy_to_user EFAULT enforcement (C22)
- *   - Full signal virtualization: rt_sigaction, rt_sigprocmask, rt_sigpending,
- *     sigaltstack (4.4, B4, B6, B24, F3, F5, F6)
- *   - Virtual no_new_privs and dumpable prctl flags (C21, C31)
- *   - Program seccomp-BPF filter installation & runtime evaluation (4.2, B9)
- *   - Lock-depth invariant check before blocking syscalls (section 5)
- *
- * Built freestanding with zero libc and zero external symbols.
  */
 #define _GNU_SOURCE
 #include <stdint.h>
@@ -84,16 +70,8 @@
 #define SECCOMP_GET_ACTION_AVAIL_OP 2
 #define SECCOMP_FILTER_FLAG_NEW_LISTENER_BIT (1u << 3)
 
-struct ayana_rlimit64 {
-  uint64_t rlim_cur;
-  uint64_t rlim_max;
-};
-
-struct ayana_user_fprog {
-  uint16_t len;
-  uint16_t pad[3];
-  uint64_t filter;
-};
+struct ayana_rlimit64 { uint64_t rlim_cur, rlim_max; };
+struct ayana_user_fprog { uint16_t len, pad[3]; uint64_t filter; };
 
 struct ayana_min_ctx {
   struct ayana_brk_state brk;
@@ -128,13 +106,10 @@ struct ayana_min_setup_cfg {
 };
 
 static inline void pub_begin(struct ayana_proc_public *p) {
-  if (!p) return;
-  __atomic_fetch_add(&p->seq, 1ULL, __ATOMIC_ACQ_REL);
+  if (p) __atomic_fetch_add(&p->seq, 1ULL, __ATOMIC_ACQ_REL);
 }
-
 static inline void pub_end(struct ayana_proc_public *p) {
-  if (!p) return;
-  __atomic_fetch_add(&p->seq, 1ULL, __ATOMIC_RELEASE);
+  if (p) __atomic_fetch_add(&p->seq, 1ULL, __ATOMIC_RELEASE);
 }
 
 static void sync_public_state(struct ayana_thread *t, struct ayana_min_ctx *ctx) {
@@ -192,8 +167,7 @@ const struct ayana_prog_seccomp_state *ayana_min_get_prog_seccomp(struct ayana_t
 
 void ayana_engine_init(struct ayana_thread *t, int token_fd) {
   (void)token_fd;
-  if (!t) return;
-  t->cond_flags |= AYANA_COND_NOFILE_LIMIT;
+  if (t) t->cond_flags |= AYANA_COND_NOFILE_LIMIT;
 }
 
 void ayana_engine_signal(struct ayana_thread *t, int sig, siginfo_t *si, void *uctx) {
@@ -214,16 +188,13 @@ static long install_prog_filter(struct ayana_thread *t, struct ayana_min_ctx *ct
   struct ayana_user_fprog fp;
   long cr = t->ops->copy_from_user(&fp, user_fprog, sizeof(fp));
   if (cr < 0) return cr;
-  if (fp.len == 0u || fp.len > AYANA_PROG_SECCOMP_MAX_INSNS || fp.filter == 0u) {
-    return -E_INVAL;
-  }
+  if (fp.len == 0u || fp.len > AYANA_PROG_SECCOMP_MAX_INSNS || fp.filter == 0u) return -E_INVAL;
 
   uint64_t bytes = (uint64_t)fp.len * sizeof(struct ayana_sock_filter);
   struct ayana_sock_filter *copy = (struct ayana_sock_filter *)ayana_alloc_pool_carve(ctx->pool, bytes);
   if (!copy) return -E_NOMEM;
   cr = t->ops->copy_from_user(copy, (const void *)(uintptr_t)fp.filter, bytes);
   if (cr < 0) return cr;
-
   if (ayana_prog_seccomp_validate(copy, fp.len) != 0) return -E_INVAL;
 
   if (!ctx->wrap_scratch) {
@@ -272,9 +243,7 @@ static long handle_seccomp_syscall(struct ayana_thread *t, struct ayana_min_ctx 
     if (act == AYANA_SECCOMP_RET_KILL_PROCESS || act == AYANA_SECCOMP_RET_KILL_THREAD ||
         act == AYANA_SECCOMP_RET_TRAP || act == AYANA_SECCOMP_RET_ERRNO ||
         act == AYANA_SECCOMP_RET_TRACE || act == AYANA_SECCOMP_RET_LOG ||
-        act == AYANA_SECCOMP_RET_ALLOW) {
-      return 0;
-    }
+        act == AYANA_SECCOMP_RET_ALLOW) return 0;
     return -E_OPNOTSUPP;
   }
   return -E_INVAL;
@@ -288,25 +257,17 @@ static long handle_prctl(struct ayana_thread *t, struct ayana_min_ctx *ctx, cons
     sync_public_state(t, ctx);
     return 0;
   }
-  if (opt == PR_GET_NO_NEW_PRIVS_OP) {
-    return (long)ctx->virt_no_new_privs;
-  }
+  if (opt == PR_GET_NO_NEW_PRIVS_OP) return (long)ctx->virt_no_new_privs;
   if (opt == PR_SET_DUMPABLE_OP) {
     if (args[1] != 0L && args[1] != 1L) return -E_INVAL;
     ctx->virt_dumpable = (uint32_t)args[1];
     sync_public_state(t, ctx);
     return 0;
   }
-  if (opt == PR_GET_DUMPABLE_OP) {
-    return (long)ctx->virt_dumpable;
-  }
-  if (opt == PR_GET_SECCOMP_OP) {
-    return (long)ctx->prog_seccomp.mode;
-  }
+  if (opt == PR_GET_DUMPABLE_OP) return (long)ctx->virt_dumpable;
+  if (opt == PR_GET_SECCOMP_OP) return (long)ctx->prog_seccomp.mode;
   if (opt == PR_SET_SECCOMP_OP) {
-    if (args[1] == 2L /* SECCOMP_MODE_FILTER */) {
-      return install_prog_filter(t, ctx, 0u, (const void *)(uintptr_t)args[2]);
-    }
+    if (args[1] == 2L) return install_prog_filter(t, ctx, 0u, (const void *)(uintptr_t)args[2]);
     return -E_INVAL;
   }
   return t->ops->gate(NR_PRCTL, args[0], args[1], args[2], args[3], args[4], args[5]);
@@ -397,7 +358,6 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   if (d && (d->flags & AYANA_SCF_ENOSYS)) return -E_NOSYS;
   if (nr == NR_SET_ROBUST) return -E_NOSYS;
 
-  /* Virtual signal syscalls (4.4). */
   if (ctx && t->sig_state) {
     struct ayana_thread_sig_state *ts = (struct ayana_thread_sig_state *)t->sig_state;
     if (nr == NR_RT_SIGACTION) {
@@ -425,7 +385,6 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
     }
   }
 
-  /* Program seccomp & virtual prctl flags (4.2, C21, C31). */
   if (nr == NR_SECCOMP && ctx) return handle_seccomp_syscall(t, ctx, args);
   if (nr == NR_PRCTL && ctx) return handle_prctl(t, ctx, args);
 
@@ -478,8 +437,7 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
       if (ayana_fd_is_reserved(&ctx->fd_policy, args[0])) return -E_BADF;
     } else if (nr == NR_CLOSE_RANGE) {
       uint32_t clamped = 0u;
-      int rc = ayana_fd_clamp_close_range(&ctx->fd_policy,
-                                          (uint32_t)args[0], (uint32_t)args[1], &clamped);
+      int rc = ayana_fd_clamp_close_range(&ctx->fd_policy, (uint32_t)args[0], (uint32_t)args[1], &clamped);
       if (rc < 0) return rc;
       if (rc == 0) return 0;
       return t->ops->gate(NR_CLOSE_RANGE, args[0], (long)clamped, args[2], 0, 0, 0);

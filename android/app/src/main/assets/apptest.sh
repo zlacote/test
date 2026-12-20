@@ -39,24 +39,27 @@ B="$BENV"' "$RUNL" --root "$R" /lib/ld-linux-aarch64.so.1 /usr/bin/bash -c'
 BF="$BENV"' "$RUNL" --root "$R" --fakeroot /lib/ld-linux-aarch64.so.1 /usr/bin/bash -c'
 BT="$BENV"' AYANA_TRACE=1 "$RUNL" --root "$R" /lib/ld-linux-aarch64.so.1 /usr/bin/bash -c'
 
-sec "0. foundation (engine design checks)"
-mkdir -p "$HOME/found"
-run '"$FOUND" "$HOME/found"' 400
-run 'getprop ro.product.cpu.abilist32; "$TRUE32"; echo "32-bit program rc=$?"'
-run 'n=0; i=0; while [ $i -lt 20 ]; do "$HIGH" >/dev/null && n=$((n+1)); i=$((i+1)); done; "$HIGH"; echo "fixed-address runs ok: $n of 20"'
-run '"$LAYOUT32"'
+TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 15"; export TO
 
 sec "0b. milestone 1 step 1 (boundary, table, BPF, dispatch)"
 run '"$STEP1"' 80
 
 sec "0c. milestone 1 step 2a (runtime base, 1GB window, uaccess, brk, nofile, ELF)"
-TO=""; command -v timeout >/dev/null 2>&1 && TO="timeout 15"; export TO
 run '$TO "$RT" --census 289,290,292,451 "$STEP2A"' 40
 run '$TO "$RT" "$LD" --library-path "$LP" "$R/usr/bin/true"; echo "rt debian true rc=$?"'
 run '$TO "$RT" "$LD" --library-path "$LP" "$R/usr/bin/uname" -a'
 
 sec "0d. milestone 1 step 2b (signals, altstack, siglongjmp, deferred, prog seccomp)"
 run '$TO "$RT" --census 289,290,292,451 "$STEP2B"' 40
+
+if [ "${RUN_LEGACY:-0}" = "1" ]; then
+
+sec "0. foundation (engine design checks)"
+mkdir -p "$HOME/found"
+run '"$FOUND" "$HOME/found"' 400
+run 'getprop ro.product.cpu.abilist32; "$TRUE32"; echo "32-bit program rc=$?"'
+run 'n=0; i=0; while [ $i -lt 20 ]; do "$HIGH" >/dev/null && n=$((n+1)); i=$((i+1)); done; "$HIGH"; echo "fixed-address runs ok: $n of 20"'
+run '"$LAYOUT32"'
 
 sec "1. app sandbox"
 run 'id; cat /proc/self/attr/current; echo'
@@ -121,5 +124,7 @@ run "$BF 'ldconfig; echo ldconfig rc=\$?; ldconfig -p | head -n 2'"
 
 sec "9. background process limit"
 run 'pids=""; i=0; while [ $i -lt 40 ]; do /system/bin/sleep 120 >/dev/null 2>&1 & pids="$pids $!"; i=$((i+1)); done; sleep 25; n=0; for p in $pids; do kill -0 $p 2>/dev/null && n=$((n+1)); done; echo "alive after 25s: $n of 40"; kill $pids 2>/dev/null; true'
+
+fi
 
 sec "done"

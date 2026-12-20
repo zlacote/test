@@ -16,9 +16,7 @@ int ayana_stacks_init(struct ayana_stack_pool *sp,
                       uint64_t base, uint64_t size,
                       ayana_mprotect_fn mprotect_cb,
                       struct ayana_alloc_pool *alloc_pool) {
-  if (!sp || (base & (AYANA_SLOT_STRIDE - 1ULL)) != 0u || size < AYANA_SLOT_STRIDE) {
-    return -E_INVAL;
-  }
+  if (!sp || (base & (AYANA_SLOT_STRIDE - 1ULL)) != 0u || size < AYANA_SLOT_STRIDE) return -E_INVAL;
   sp->base = base;
   sp->size = size;
   sp->capacity = (uint32_t)(size >> AYANA_SLOT_SHIFT);
@@ -53,9 +51,7 @@ struct ayana_thread_slot *ayana_stacks_alloc(struct ayana_stack_pool *sp) {
   for (;;) {
     if (idx >= sp->capacity) return NULL;
     if (__atomic_compare_exchange_n(&sp->carved, &idx, idx + 1u, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-      break;
-    }
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
   }
 
   uint64_t sbase = sp->base + ((uint64_t)idx << AYANA_SLOT_SHIFT);
@@ -92,9 +88,7 @@ void ayana_stacks_free(struct ayana_stack_pool *sp, struct ayana_thread_slot *sl
     __atomic_store_n(&slot->next_free, old_idx, __ATOMIC_RELAXED);
     uint64_t desired = ((gen + 1ULL) << 32) | (uint64_t)slot->index;
     if (__atomic_compare_exchange_n(&sp->free_head, &head, desired, 0,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-      return;
-    }
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   }
 }
 

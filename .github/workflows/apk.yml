@@ -35,8 +35,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Host tests (core invariants, BPF simulator, dispatch, step2a)
+      - name: Host tests (core invariants, BPF simulator, dispatch, step2a, step2b)
         run: |
+          set -o pipefail
           mkdir -p build_out
           bash tests/host/run.sh 2>&1 | tee -a build_out/build.log
 
@@ -78,7 +79,9 @@ jobs:
           done
 
       - name: Native executables
-        run: bash android/native.sh 2>&1 | tee -a build_out/build.log
+        run: |
+          set -o pipefail
+          bash android/native.sh 2>&1 | tee -a build_out/build.log
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v5
@@ -86,7 +89,9 @@ jobs:
           gradle-version: ${{ env.GRADLE_VERSION }}
 
       - name: Build APK
-        run: gradle -p android :app:assembleRelease --stacktrace --warning-mode summary 2>&1 | tee -a build_out/build.log
+        run: |
+          set -o pipefail
+          gradle -p android :app:assembleRelease --stacktrace --warning-mode summary 2>&1 | tee -a build_out/build.log
 
       - name: Collect APK
         run: |

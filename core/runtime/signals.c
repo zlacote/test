@@ -1,7 +1,5 @@
 /*
  * Freestanding signal virtualization (execution-model 4.4, B4, B6, B24, F3-F6).
- *
- * Built with zero libc, zero external symbols, and stack frames <= 512 B.
  */
 #include "ayana/signals.h"
 #include "ayana/util.h"
@@ -51,9 +49,7 @@ static void sync_pub_signals(struct ayana_thread *t,
   if (!t || !t->pub_state) return;
   struct ayana_proc_public *p = t->pub_state;
   __atomic_fetch_add(&p->seq, 1ULL, __ATOMIC_ACQ_REL);
-  if (ts) {
-    p->sig_mask = ts->virt_mask;
-  }
+  if (ts) p->sig_mask = ts->virt_mask;
   if (tbl) {
     uint64_t caught = 0ULL, ignored = 0ULL;
     for (uint32_t i = 0; i < AYANA_NSIG; i++) {
@@ -89,26 +85,19 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
   struct ayana_ksigaction old_act;
   sig_lock(tbl);
   old_act = tbl->actions[sig - 1];
-  if (user_act) {
-    tbl->actions[sig - 1] = new_act;
-  }
+  if (user_act) tbl->actions[sig - 1] = new_act;
   sig_unlock(tbl);
 
   if (user_oact) {
     long cr = t->ops->copy_to_user(user_oact, &old_act, sizeof(old_act));
     if (cr < 0) {
-      if (user_act) {
-        sig_lock(tbl);
-        tbl->actions[sig - 1] = old_act;
-        sig_unlock(tbl);
-      }
+      if (user_act) { sig_lock(tbl); tbl->actions[sig - 1] = old_act; sig_unlock(tbl); }
       return cr;
     }
   }
 
   if (user_act) {
     sync_pub_signals(t, tbl, NULL);
-    /* Protected signals stay owned by the runtime in the real kernel (4.4, F3). */
     if (!is_protected_sig(sig) && t->ops && t->ops->gate) {
       struct ayana_ksigaction real_act;
       ayana_memset(&real_act, 0, sizeof(real_act));
@@ -116,8 +105,6 @@ long ayana_sig_rt_sigaction(struct ayana_thread *t,
         real_act.handler = new_act.handler;
         real_act.flags = new_act.flags & (AYANA_SA_NOCLDSTOP | AYANA_SA_NOCLDWAIT);
       } else {
-        /* Install runtime trampoline on our 128 KB sigaltstack without SA_RESTART
-         * so blocking gate syscalls wake with -EINTR and we apply virtual restart. */
         real_act.handler = trampoline_addr;
         real_act.flags = AYANA_SA_SIGINFO | AYANA_SA_ONSTACK | AYANA_SA_NODEFER |
                          (new_act.flags & (AYANA_SA_NOCLDSTOP | AYANA_SA_NOCLDWAIT));
@@ -141,9 +128,7 @@ long ayana_sig_rt_sigprocmask(struct ayana_thread *t,
 
   uint64_t new_in = 0ULL;
   if (user_set) {
-    if (how != AYANA_SIG_BLOCK && how != AYANA_SIG_UNBLOCK && how != AYANA_SIG_SETMASK) {
-      return -E_INVAL;
-    }
+    if (how != AYANA_SIG_BLOCK && how != AYANA_SIG_UNBLOCK && how != AYANA_SIG_SETMASK) return -E_INVAL;
     long cr = t->ops->copy_from_user(&new_in, user_set, sizeof(new_in));
     if (cr < 0) return cr;
   }
@@ -209,7 +194,7 @@ long ayana_sig_sigaltstack(struct ayana_thread *t,
     long cr = t->ops->copy_from_user(&new_ss, user_ss, sizeof(new_ss));
     if (cr < 0) return cr;
     if (on_alt) return -E_PERM;
-    int flags = new_ss.ss_flags & ~0x80000000; /* ignore SS_AUTODISARM bit if set */
+    int flags = new_ss.ss_flags & ~0x80000000;
     if (flags != 0 && flags != AYANA_SS_DISABLE) return -E_INVAL;
     if (flags == 0 && new_ss.ss_size < AYANA_MINSIGSTKSZ) return -E_NOMEM;
   }
@@ -245,10 +230,7 @@ int ayana_sig_defer_push(struct ayana_thread_sig_state *ts,
   slot->sig = sig;
   slot->pad = 0u;
   if (info) ayana_memcpy(&slot->info, info, sizeof(*info));
-  else {
-    ayana_memset(&slot->info, 0, sizeof(slot->info));
-    slot->info.si_signo = sig;
-  }
+  else { ayana_memset(&slot->info, 0, sizeof(slot->info)); slot->info.si_signo = sig; }
   ts->deferred_tail = (ts->deferred_tail + 1u) % AYANA_DEFERRED_CAP;
   ts->deferred_count++;
   if (hdr) __atomic_fetch_add(&hdr->pending_exit_work, 1ULL, __ATOMIC_RELEASE);
@@ -265,7 +247,6 @@ int ayana_sig_defer_pop_unblocked(struct ayana_thread_sig_state *ts,
     int sig = ts->deferred[idx].sig;
     if ((ts->virt_mask & ayana_sig_bit(sig)) == 0ULL) {
       *out = ts->deferred[idx];
-      /* Compact queue preserving arrival order. */
       for (uint32_t j = i; j + 1u < cnt; j++) {
         uint32_t cur = (ts->deferred_head + j) % AYANA_DEFERRED_CAP;
         uint32_t nxt = (ts->deferred_head + j + 1u) % AYANA_DEFERRED_CAP;
@@ -289,11 +270,7 @@ void ayana_sig_fill_seccomp_siginfo(struct ayana_siginfo_raw *out,
   ayana_memset(out, 0, sizeof(*out));
   out->si_signo = AYANA_SIGSYS;
   out->si_errno = (int32_t)trap_data;
-  out->si_code = 1; /* SYS_SECCOMP */
-  /* Linux aarch64 _sigsys union starts at offset 16 (fields[0]):
-   *   void    *_call_addr;  // offset 0..7
-   *   int      _syscall;    // offset 8..11
-   *   unsigned _arch;       // offset 12..15 */
+  out->si_code = 1;
   ayana_memcpy(&out->fields[0], &call_addr, sizeof(call_addr));
   ayana_memcpy(&out->fields[8], &syscall_nr, sizeof(syscall_nr));
   ayana_memcpy(&out->fields[12], &arch, sizeof(arch));
@@ -331,9 +308,7 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
   sig_unlock(tbl);
 
   if (act.handler == AYANA_SIG_IGN) return 0;
-  if (act.handler == AYANA_SIG_DFL) {
-    return ayana_sig_default_ignored(sig) ? 0 : -1;
-  }
+  if (act.handler == AYANA_SIG_DFL) return ayana_sig_default_ignored(sig) ? 0 : -1;
 
   if ((act.flags & AYANA_SA_RESETHAND) != 0ULL && !is_protected_sig(sig) && t->ops && t->ops->gate) {
     struct ayana_ksigaction dfl;
@@ -341,8 +316,6 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
     t->ops->gate(nr_rt_sigaction, sig, (long)(uintptr_t)&dfl, 0, 8, 0, 0);
   }
 
-  /* Choose destination stack: program's virtual altstack if requested & active,
-   * otherwise below the program's interrupted sp (decision B24). */
   uint64_t user_sp = read_u64_at(kernel_uc, AYANA_AARCH64_UC_SP_OFF);
   int on_alt = sp_on_virt_altstack(&ts->virt_altstack, user_sp);
   uint64_t dst_top = user_sp;
@@ -356,59 +329,38 @@ int ayana_sig_deliver_aarch64(struct ayana_thread *t,
   if (frame_addr >= dst_top ||
       ayana_overlaps_window(frame_addr, AYANA_AARCH64_PROG_FRAME_SIZE,
                             t->window_base, t->window_size)) {
-    return -1; /* stack overflow or overlap with runtime window -> fatal SIGSEGV */
+    return -1;
   }
 
   uint64_t info_addr = frame_addr;
   uint64_t uc_addr = frame_addr + 128ULL;
 
-  /* Build siginfo_t + full ucontext_t (incl. FPSIMD/SVE __reserved) via guarded
-   * copy_to_user so an unusable program stack cleanly kills with SIGSEGV. */
   struct ayana_siginfo_raw local_si;
-  if (info) {
-    local_si = *info;
-  } else {
-    ayana_memset(&local_si, 0, sizeof(local_si));
-    local_si.si_signo = sig;
-  }
-  if (t->ops->copy_to_user((void *)(uintptr_t)info_addr, &local_si, sizeof(local_si)) < 0) {
-    return -1;
-  }
-  if (t->ops->copy_to_user((void *)(uintptr_t)uc_addr, kernel_uc, AYANA_AARCH64_UC_SIZE) < 0) {
-    return -1;
-  }
+  if (info) local_si = *info;
+  else { ayana_memset(&local_si, 0, sizeof(local_si)); local_si.si_signo = sig; }
 
-  /* Patch virtual uc_stack and virtual uc_sigmask into the program's frame. */
+  if (t->ops->copy_to_user((void *)(uintptr_t)info_addr, &local_si, sizeof(local_si)) < 0) return -1;
+  if (t->ops->copy_to_user((void *)(uintptr_t)uc_addr, kernel_uc, AYANA_AARCH64_UC_SIZE) < 0) return -1;
+
   struct ayana_stack_t virt_ss = ts->virt_altstack;
   if (on_alt) virt_ss.ss_flags |= AYANA_SS_ONSTACK;
   if (t->ops->copy_to_user((void *)(uintptr_t)(uc_addr + AYANA_AARCH64_UC_STACK_OFF),
-                           &virt_ss, sizeof(virt_ss)) < 0) {
-    return -1;
-  }
+                           &virt_ss, sizeof(virt_ss)) < 0) return -1;
+
   uint64_t old_virt_mask = ts->virt_mask;
   if (t->ops->copy_to_user((void *)(uintptr_t)(uc_addr + AYANA_AARCH64_UC_SIGMASK_OFF),
-                           &old_virt_mask, sizeof(old_virt_mask)) < 0) {
-    return -1;
-  }
+                           &old_virt_mask, sizeof(old_virt_mask)) < 0) return -1;
 
-  /* Write 16-byte trailer for ayana_sig_return_stub right after rt_sigframe. */
   uint64_t trailer[2] = { AYANA_SIGFRAME_MAGIC, (uint64_t)(uintptr_t)slot_ptr };
   if (t->ops->copy_to_user((void *)(uintptr_t)(frame_addr + AYANA_AARCH64_RT_SIGFRAME_SIZE),
-                           trailer, sizeof(trailer)) < 0) {
-    return -1;
-  }
+                           trailer, sizeof(trailer)) < 0) return -1;
 
-  /* Update virtual signal mask for handler execution. */
   uint64_t new_virt_mask = old_virt_mask | act.mask;
-  if ((act.flags & AYANA_SA_NODEFER) == 0ULL) {
-    new_virt_mask |= ayana_sig_bit(sig);
-  }
+  if ((act.flags & AYANA_SA_NODEFER) == 0ULL) new_virt_mask |= ayana_sig_bit(sig);
   new_virt_mask &= ~AYANA_SIG_UNCATCHABLE_MASK;
   ts->virt_mask = new_virt_mask;
   sync_pub_signals(t, NULL, ts);
 
-  /* Rewrite kernel_uc in place so returning from our signal handler completely
-   * unwinds our 128 KB runtime stack and enters the program's handler (F6). */
   write_u64_at(kernel_uc, AYANA_AARCH64_UC_REGS_OFF + 0u * 8u, (uint64_t)(uint32_t)sig);
   write_u64_at(kernel_uc, AYANA_AARCH64_UC_REGS_OFF + 1u * 8u, info_addr);
   write_u64_at(kernel_uc, AYANA_AARCH64_UC_REGS_OFF + 2u * 8u, uc_addr);

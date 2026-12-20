@@ -1,10 +1,5 @@
 /*
  * Freestanding seccomp BPF filter builder (execution-model 4.2, 4.4, 4.5).
- *
- * Uses one per-device census bitmap (platform_blocked64) as data (principle 7):
- * any syscall killed by the platform that is not already unconditionally
- * trapped by the static table gets trapped with AYANA_TAG_PLATFORM so our
- * newest filter always overrides the platform kill.
  */
 #include "ayana/filter.h"
 #include "ayana/dispatch.h"
@@ -44,9 +39,6 @@ int ayana_filter_build(const struct ayana_filter_config *cfg,
   if ((cfg->gate64_lo >> 32) != ((cfg->gate64_hi - 1ULL) >> 32)) return -E_INVAL;
   if (cfg->gate32_lo > cfg->gate32_hi) return -E_INVAL;
 
-  /* Count extra census syscalls not already trapped unconditionally.
-   * Group contiguous runs into [lo, hi] range checks so even 100+ unused
-   * platform-blocked numbers (e.g. 295..423 on Android) take only 3 insns. */
   uint32_t extra_insns = 0;
   if (cfg->platform_blocked64) {
     uint32_t nr = 0;
@@ -74,8 +66,6 @@ int ayana_filter_build(const struct ayana_filter_config *cfg,
   if (total > max_insns || total > AYANA_BPF_MAXINSNS) return -E_NOMEM;
 
   uint32_t n = 0;
-
-  /* 1. Architecture dispatch. */
   emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_LD | AYANA_BPF_W | AYANA_BPF_ABS), 0, 0, DATA_ARCH);
   emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_JMP | AYANA_BPF_JEQ | AYANA_BPF_K),
             (uint8_t)(arm32_len + 2u), 0, AYANA_AUDIT_ARCH_AARCH64);
@@ -84,7 +74,6 @@ int ayana_filter_build(const struct ayana_filter_config *cfg,
   emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_RET | AYANA_BPF_K), 0, 0,
             AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ENGINE);
 
-  /* 2. 32-bit ARM path. */
   if (has_gate32) {
     emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_LD | AYANA_BPF_W | AYANA_BPF_ABS), 0, 0, DATA_IP_LO);
     emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_JMP | AYANA_BPF_JGE | AYANA_BPF_K), 0, 2, cfg->gate32_lo);
@@ -94,7 +83,6 @@ int ayana_filter_build(const struct ayana_filter_config *cfg,
   emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_RET | AYANA_BPF_K), 0, 0,
             AYANA_SECCOMP_RET_TRAP | AYANA_TAG_ARCH32);
 
-  /* 3. aarch64 gate IP check. */
   uint32_t lo_hi = (uint32_t)(cfg->gate64_lo >> 32);
   uint32_t lo_lo = (uint32_t)(cfg->gate64_lo & 0xffffffffu);
   uint32_t hi_lo = (uint32_t)(cfg->gate64_hi & 0xffffffffu);
@@ -110,10 +98,8 @@ int ayana_filter_build(const struct ayana_filter_config *cfg,
   }
   emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_RET | AYANA_BPF_K), 0, 0, AYANA_SECCOMP_RET_ALLOW);
 
-  /* 4. Load syscall number once. */
   emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_LD | AYANA_BPF_W | AYANA_BPF_ABS), 0, 0, DATA_NR);
 
-  /* 5. Dynamic census platform-blocked syscalls (coalesced into ranges). */
   if (cfg->platform_blocked64) {
     uint32_t nr = 0;
     while (nr < AYANA_MAX_SYSCALL_NR) {
@@ -133,7 +119,6 @@ int ayana_filter_build(const struct ayana_filter_config *cfg,
         emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_RET | AYANA_BPF_K), 0, 0,
                   AYANA_SECCOMP_RET_TRAP | AYANA_TAG_PLATFORM);
       } else {
-        /* If nr <= A <= run_end -> TRAP | AYANA_TAG_PLATFORM. */
         emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_JMP | AYANA_BPF_JGE | AYANA_BPF_K), 0, 2, nr);
         emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_JMP | AYANA_BPF_JGT | AYANA_BPF_K), 1, 0, run_end);
         emit_insn(out_buf, &n, (uint16_t)(AYANA_BPF_RET | AYANA_BPF_K), 0, 0,
@@ -143,11 +128,9 @@ int ayana_filter_build(const struct ayana_filter_config *cfg,
     }
   }
 
-  /* 6. Copy generated aarch64 BST body field-by-field (no implicit memcpy). */
   for (uint32_t i = 0; i < AYANA_BPF_AARCH64_BODY_LEN; i++) {
     const struct ayana_sock_filter *src = &ayana_bpf_aarch64_body[i];
     emit_insn(out_buf, &n, src->code, src->jt, src->jf, src->k);
   }
-
   return (int)n;
 }

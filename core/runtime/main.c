@@ -2,7 +2,7 @@
  * Ayana freestanding aarch64 runtime binary entry (Milestone 1, Step 2b).
  *
  * Linked at fixed address 0x7f00000000 carrying the 1 GB runtime window as
- * zero-initialised BSS. Zero libc; zero external symbols.
+ * zero-initialised BSS. Zero libc; zero external symbols; stack frames <= 512 B.
  */
 #define _GNU_SOURCE
 #include <stddef.h>
@@ -103,11 +103,22 @@ static struct ayana_stack_pool g_stack_pool;
 static struct ayana_syscall_mask g_platform_blocked;
 static struct ayana_sock_filter g_filter_buf[512];
 
+/* Single-threaded one-time startup scratch (keeps ayana_rt_main frame << 512 B). */
+static struct ayana_elf_info g_init_elf_info;
+static struct ayana_min_setup_cfg g_init_scfg;
+static struct ayana_filter_config g_init_fcfg;
+
 static const struct ayana_runtime_ops g_runtime_ops = {
     .gate = ayana_gate,
     .copy_from_user = ayana_uaccess_copy_from_user,
     .copy_to_user = ayana_uaccess_copy_to_user,
     .copy_str_from_user = ayana_uaccess_copy_str_from_user,
+};
+
+static const struct ayana_elf_syscalls g_elf_nrs = {
+    .nr_pread64 = NR_PREAD64,
+    .nr_mmap = NR_MMAP,
+    .nr_munmap = NR_MUNMAP,
 };
 
 static void rt_write_err(const char *s) {
@@ -122,7 +133,6 @@ static void __attribute__((noreturn)) rt_die(const char *msg) {
   for (;;) {}
 }
 
-/* Terminate the process with default signal death (exact WTERMSIG). */
 static void __attribute__((noreturn)) rt_die_signal(int sig) {
   struct ayana_ksigaction dfl;
   ayana_memset(&dfl, 0, sizeof(dfl));
@@ -141,7 +151,6 @@ static long rt_mprotect_cb(void *addr, uint64_t len, int prot) {
 }
 
 static int is_syscall_restartable(long nr) {
-  /* Timed waits & sigsuspend never auto-restart on SA_RESTART on Linux. */
   if (nr == 22 || nr == 72 || nr == 73 || nr == 101 || nr == 115 ||
       nr == 133 || nr == 137 || nr == 441) {
     return 0;
@@ -149,7 +158,6 @@ static int is_syscall_restartable(long nr) {
   return 1;
 }
 
-/* SIGSEGV / SIGBUS handler on the 128 KB signal/runtime stack. */
 __attribute__((used))
 void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   ucontext_t *uc = (ucontext_t *)uctx_v;
@@ -159,7 +167,6 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
     return;
   }
 
-  /* Genuine program fault: honour virtual SIGSEGV/SIGBUS disposition (B24). */
   struct ayana_thread *t = &slot->thread;
   struct ayana_sig_table *tbl = ayana_min_get_sig_table(t);
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
@@ -170,7 +177,6 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
                                        NR_RT_SIGACTION);
     if (dr == 1) return;
   }
-  /* Default fatal fault: reset handler and return to faulting instruction. */
   struct ayana_ksigaction dfl;
   ayana_memset(&dfl, 0, sizeof(dfl));
   ayana_gate(NR_RT_SIGACTION, sig, (long)(uintptr_t)&dfl, 0, 8, 0, 0);
@@ -178,13 +184,11 @@ void ayana_sigfault_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_
   ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_UNBLOCK, (long)(uintptr_t)&bit, 0, 8, 0, 0);
 }
 
-/* Runtime trampoline for all program-installed signal handlers (4.4). */
 __attribute__((used))
 void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   ucontext_t *uc = (ucontext_t *)uctx_v;
   struct ayana_thread *t = &slot->thread;
 
-  /* Defer asynchronous signals arriving while the runtime is executing (G15). */
   if (__atomic_load_n(&slot->sig.in_runtime, __ATOMIC_ACQUIRE) != 0u) {
     ayana_sig_defer_push(&slot->sig, t->header, sig, (const struct ayana_siginfo_raw *)si);
     return;
@@ -199,7 +203,6 @@ void ayana_sig_trampoline_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_t
   if (dr < 0) rt_die_signal(sig);
 }
 
-/* C body of SIGSYS handler on the thread's 128 KB signal/runtime stack. */
 __attribute__((used))
 void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_slot *slot) {
   (void)sig;
@@ -214,7 +217,6 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   struct ayana_sig_table *tbl = ayana_min_get_sig_table(t);
   uint64_t stub_addr = (uint64_t)(uintptr_t)ayana_sig_return_stub;
 
-  /* 1. Untagged SIGSYS (or program's own SECCOMP_RET_TRAP winning in kernel). */
   if (!ayana_is_runtime_tag(tag)) {
     __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
     if (tbl) {
@@ -236,7 +238,6 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   long ret = 0;
   int ran_syscall = 1;
 
-  /* 2. Program seccomp filter evaluation (4.2, B9). */
   if (target == t->header->prog_seccomp_entry) {
     const struct ayana_prog_seccomp_state *ps = ayana_min_get_prog_seccomp(t);
     struct ayana_seccomp_data sd;
@@ -267,7 +268,6 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
       ret = -(long)(data & 0xfffu);
       ran_syscall = 0;
     } else {
-      /* ALLOW / LOG: continue to base dispatch route. */
       enum ayana_dispatch_kind base_k = ayana_dispatch_base_route(
           (uint32_t)nr, t->cond_flags, t->platform_blocked);
       target = (base_k == AYANA_DISP_DIRECT) ? t->header->gate_entry : t->header->engine_entry;
@@ -283,7 +283,6 @@ void ayana_sigsys_c(int sig, siginfo_t *si, void *uctx_v, struct ayana_thread_sl
   }
   uc->uc_mcontext.regs[0] = (uint64_t)ret;
 
-  /* 3. Single-load exit work check for deferred asynchronous signals (4.4, B27). */
   __atomic_store_n(&slot->sig.in_runtime, 0u, __ATOMIC_RELEASE);
   if (__atomic_load_n(&t->header->pending_exit_work, __ATOMIC_ACQUIRE) != 0ULL) {
     struct ayana_deferred_sig def;
@@ -308,6 +307,49 @@ static void parse_census_csv(const char *s, struct ayana_syscall_mask *m) {
     if (any && v < AYANA_MAX_SYSCALL_NR) ayana_mask_set(m, v);
     if (*s == ',') s++;
     else if (*s) break;
+  }
+}
+
+static __attribute__((noinline)) void rt_install_signals_and_seccomp(struct ayana_thread_slot *slot0) {
+  struct ayana_stack_t ss;
+  ss.ss_sp = slot0->alt_stack_base;
+  ss.ss_flags = 0;
+  ss.pad = 0;
+  ss.ss_size = slot0->alt_stack_size;
+  if (ayana_gate(NR_SIGALTSTACK, (long)(uintptr_t)&ss, 0, 0, 0, 0, 0) != 0) {
+    rt_die("sigaltstack failed");
+  }
+
+  struct ayana_ksigaction sa;
+  ayana_memset(&sa, 0, sizeof(sa));
+  sa.handler = (uint64_t)(uintptr_t)ayana_sigfault_entry;
+  sa.flags = AYANA_SA_SIGINFO | AYANA_SA_ONSTACK | AYANA_SA_NODEFER;
+  if (ayana_gate(NR_RT_SIGACTION, AYANA_SIGSEGV, (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0 ||
+      ayana_gate(NR_RT_SIGACTION, AYANA_SIGBUS,  (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0) {
+    rt_die("fault handler install failed");
+  }
+
+  sa.handler = (uint64_t)(uintptr_t)ayana_sigsys_entry;
+  if (ayana_gate(NR_RT_SIGACTION, AYANA_SIGSYS, (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0) {
+    rt_die("SIGSYS handler install failed");
+  }
+  uint64_t unblock = AYANA_SIG_PROTECTED_MASK;
+  ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_UNBLOCK, (long)(uintptr_t)&unblock, 0, 8, 0, 0);
+
+  ayana_memset(&g_init_fcfg, 0, sizeof(g_init_fcfg));
+  g_init_fcfg.gate64_lo = (uint64_t)(uintptr_t)ayana_gate_start;
+  g_init_fcfg.gate64_hi = (uint64_t)(uintptr_t)ayana_gate_end;
+  g_init_fcfg.platform_blocked64 = &g_platform_blocked;
+
+  int flen = ayana_filter_build(&g_init_fcfg, g_filter_buf, 512u);
+  if (flen <= 0) rt_die("BPF filter build failed");
+
+  if (ayana_gate(NR_PRCTL, PR_SET_NNP, 1, 0, 0, 0, 0) != 0) {
+    rt_die("prctl NO_NEW_PRIVS failed");
+  }
+  struct ayana_sock_fprog fprog = {(uint16_t)flen, g_filter_buf};
+  if (ayana_gate(NR_SECCOMP, SECCOMP_SET_FILTER, 0, (long)(uintptr_t)&fprog, 0, 0, 0) != 0) {
+    rt_die("seccomp install failed");
   }
 }
 
@@ -385,13 +427,11 @@ void ayana_rt_main(uint64_t *orig_sp) {
                            O_RDONLY_VAL | O_CLOEXEC_VAL, 0, 0, 0);
   if (elf_fd < 0) rt_die("cannot open target ELF");
 
-  struct ayana_elf_syscalls elf_nrs = { NR_PREAD64, NR_MMAP, NR_MUNMAP };
-  struct ayana_elf_info elf_info;
-  ayana_memset(&elf_info, 0, sizeof(elf_info));
+  ayana_memset(&g_init_elf_info, 0, sizeof(g_init_elf_info));
   uint64_t full_win_size = ayana_align_up(win_hi - AYANA_WINDOW_BASE_64, page_size);
   long lr = ayana_elf_load_fd((int)elf_fd, page_size,
                               AYANA_WINDOW_BASE_64, full_win_size,
-                              ayana_gate, &elf_nrs, &elf_info);
+                              ayana_gate, &g_elf_nrs, &g_init_elf_info);
   ayana_gate(NR_CLOSE, elf_fd, 0, 0, 0, 0, 0);
   if (lr != 0) rt_die("ELF load failed");
 
@@ -410,80 +450,35 @@ void ayana_rt_main(uint64_t *orig_sp) {
   t->tid_real = (uint32_t)ayana_gate(NR_GETTID, 0, 0, 0, 0, 0, 0);
   t->tid_virt = t->tid_real;
 
-  struct ayana_dispatch_targets dt = {
-      .direct       = hdr->gate_entry,
-      .desc_limit   = hdr->desc_limit_entry,
-      .desc_mgmt    = hdr->desc_mgmt_entry,
-      .sock_fast    = hdr->sock_fast_entry,
-      .engine       = hdr->engine_entry,
-      .prog_seccomp = hdr->prog_seccomp_entry,
-  };
-
-  struct ayana_min_setup_cfg scfg;
-  scfg.pool = &g_alloc_pool;
-  scfg.arena = &slot0->arena;
-  scfg.brk_base = elf_info.brk_base;
-  scfg.real_nofile_max = rl.rlim_max;
-  scfg.init_nofile_cur = init_cur;
-  scfg.gate64_lo = (uint64_t)(uintptr_t)ayana_gate_start;
-  scfg.gate64_hi = (uint64_t)(uintptr_t)ayana_gate_end;
-  scfg.sig_trampoline_addr = (uint64_t)(uintptr_t)ayana_sig_trampoline_entry;
-  scfg.sig_return_stub_addr = (uint64_t)(uintptr_t)ayana_sig_return_stub;
-  scfg.disp_targets = dt;
+  g_init_scfg.pool = &g_alloc_pool;
+  g_init_scfg.arena = &slot0->arena;
+  g_init_scfg.brk_base = g_init_elf_info.brk_base;
+  g_init_scfg.real_nofile_max = rl.rlim_max;
+  g_init_scfg.init_nofile_cur = init_cur;
+  g_init_scfg.gate64_lo = (uint64_t)(uintptr_t)ayana_gate_start;
+  g_init_scfg.gate64_hi = (uint64_t)(uintptr_t)ayana_gate_end;
+  g_init_scfg.sig_trampoline_addr = (uint64_t)(uintptr_t)ayana_sig_trampoline_entry;
+  g_init_scfg.sig_return_stub_addr = (uint64_t)(uintptr_t)ayana_sig_return_stub;
+  g_init_scfg.disp_targets.direct = hdr->gate_entry;
+  g_init_scfg.disp_targets.desc_limit = hdr->desc_limit_entry;
+  g_init_scfg.disp_targets.desc_mgmt = hdr->desc_mgmt_entry;
+  g_init_scfg.disp_targets.sock_fast = hdr->sock_fast_entry;
+  g_init_scfg.disp_targets.engine = hdr->engine_entry;
+  g_init_scfg.disp_targets.prog_seccomp = hdr->prog_seccomp_entry;
 
   ayana_engine_init(t, -1);
-  ayana_min_engine_setup(t, &scfg);
-  ayana_dispatch_fill(own_tbl, t->cond_flags, &g_platform_blocked, &dt);
+  ayana_min_engine_setup(t, &g_init_scfg);
+  ayana_dispatch_fill(own_tbl, t->cond_flags, &g_platform_blocked, &g_init_scfg.disp_targets);
   ayana_dispatch_fill_doorbell(bell_tbl, hdr->doorbell_entry);
 
-  struct ayana_stack_t ss;
-  ss.ss_sp = slot0->alt_stack_base;
-  ss.ss_flags = 0;
-  ss.pad = 0;
-  ss.ss_size = slot0->alt_stack_size;
-  if (ayana_gate(NR_SIGALTSTACK, (long)(uintptr_t)&ss, 0, 0, 0, 0, 0) != 0) {
-    rt_die("sigaltstack failed");
-  }
-
-  struct ayana_ksigaction sa;
-  ayana_memset(&sa, 0, sizeof(sa));
-  sa.handler = (uint64_t)(uintptr_t)ayana_sigfault_entry;
-  sa.flags = AYANA_SA_SIGINFO | AYANA_SA_ONSTACK | AYANA_SA_NODEFER;
-  if (ayana_gate(NR_RT_SIGACTION, AYANA_SIGSEGV, (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0 ||
-      ayana_gate(NR_RT_SIGACTION, AYANA_SIGBUS,  (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0) {
-    rt_die("fault handler install failed");
-  }
-
-  sa.handler = (uint64_t)(uintptr_t)ayana_sigsys_entry;
-  if (ayana_gate(NR_RT_SIGACTION, AYANA_SIGSYS, (long)(uintptr_t)&sa, 0, 8, 0, 0) != 0) {
-    rt_die("SIGSYS handler install failed");
-  }
-  uint64_t unblock = AYANA_SIG_PROTECTED_MASK;
-  ayana_gate(NR_RT_SIGPROCMASK, AYANA_SIG_UNBLOCK, (long)(uintptr_t)&unblock, 0, 8, 0, 0);
-
-  struct ayana_filter_config fcfg;
-  ayana_memset(&fcfg, 0, sizeof(fcfg));
-  fcfg.gate64_lo = (uint64_t)(uintptr_t)ayana_gate_start;
-  fcfg.gate64_hi = (uint64_t)(uintptr_t)ayana_gate_end;
-  fcfg.platform_blocked64 = &g_platform_blocked;
-
-  int flen = ayana_filter_build(&fcfg, g_filter_buf, 512u);
-  if (flen <= 0) rt_die("BPF filter build failed");
-
-  if (ayana_gate(NR_PRCTL, PR_SET_NNP, 1, 0, 0, 0, 0) != 0) {
-    rt_die("prctl NO_NEW_PRIVS failed");
-  }
-  struct ayana_sock_fprog fprog = {(uint16_t)flen, g_filter_buf};
-  if (ayana_gate(NR_SECCOMP, SECCOMP_SET_FILTER, 0, (long)(uintptr_t)&fprog, 0, 0, 0) != 0) {
-    rt_die("seccomp install failed");
-  }
+  rt_install_signals_and_seccomp(slot0);
 
   uint64_t vec_bytes = 65536u;
   void *stack_slot = (void *)(uintptr_t)(((uint64_t)(uintptr_t)orig_sp - 16384u - vec_bytes) & ~15ULL);
   void *new_sp = ayana_elf_build_stack(stack_slot, vec_bytes,
                                        argc - argi, argv + argi, envp, auxv,
-                                       &elf_info, 0u, 0, 1);
+                                       &g_init_elf_info, 0u, 0, 1);
   if (!new_sp) rt_die("initial stack build failed");
 
-  ayana_jump_to_program(new_sp, (void *)(uintptr_t)elf_info.entry);
+  ayana_jump_to_program(new_sp, (void *)(uintptr_t)g_init_elf_info.entry);
 }

@@ -1,10 +1,5 @@
 /*
  * Ayana engine boundary (execution-model section 5).
- *
- * Fixed C ABI separating the runtime shell / keeper host from the engine
- * logic, so the engine can be implemented in C now and later rewritten in
- * another language compiling to freestanding machine code without changing
- * the surrounding runtime or keeper.
  */
 #ifndef AYANA_ENGINE_H
 #define AYANA_ENGINE_H

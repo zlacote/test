@@ -1,8 +1,5 @@
 /*
  * Freestanding BPF seccomp filter definitions and runtime assembler.
- *
- * Avoids pulling system libc headers into the freestanding runtime while
- * staying ABI-identical to Linux's struct sock_filter and struct seccomp_data.
  */
 #ifndef AYANA_FILTER_H
 #define AYANA_FILTER_H
@@ -71,9 +68,6 @@ struct ayana_filter_config {
   uint64_t gate64_hi;
   uint32_t gate32_lo;
   uint32_t gate32_hi;
-  /* Per-device census bitmap of aarch64 syscalls killed by the platform
-   * seccomp filter (nullable). Syscalls already unconditionally trapped by
-   * the static table are deduplicated automatically. */
   const struct ayana_syscall_mask *platform_blocked64;
 };
 

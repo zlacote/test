@@ -59,14 +59,12 @@ for obj in $CORE_OBJS build/obj-arm64/main.o; do
 done
 echo "arm64 core object invariants OK: 0 external symbols, stack frames <= 512 B"
 
-# Step 1 verification binary (BPF simulator, dispatch, live seccomp).
 "$CC" $TGT -std=c11 -O2 -fPIE -pie -Wall -Wextra -Werror $PAGE \
   -DAYANA_STEP1_ALL_IN_ONE -Icore/include -Ibuild/gen \
   -o "$OUT/libayanastep1.so" \
   tests/host/test_conformance.c tests/host/test_bpf_sim.c tests/host/test_dispatch.c \
   build/obj-arm64/filter.o build/obj-arm64/dispatch.o
 
-# Freestanding fixed-address runtime binary at 0x7f00000000 (1 GB window).
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
   -mno-outline-atomics -mbranch-protection=bti -O2 $PAGE \
   -Wl,--image-base=0x7f00000000 \
@@ -80,7 +78,6 @@ if [ -n "$undef_rt" ]; then
 fi
 echo "libayanart.so built cleanly: 0 undefined symbols"
 
-# Step 2a & 2b on-device static payloads executed inside libayanart.so.
 "$CC" $TGT -static -nostdlib -ffreestanding -fno-pie -fno-stack-protector \
   -O2 $PAGE -Icore/include -Wl,--image-base=0x10000000 \
   -o "$OUT/libayanastep2a.so" tests/host/test_step2a_device.c

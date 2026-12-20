@@ -30,7 +30,6 @@ int test_dispatch_run(void);
 #endif
 
 #if defined(__aarch64__)
-
 #include <sys/ucontext.h>
 
 extern char ayana_test_gate_start[];
@@ -41,9 +40,7 @@ long ayana_test_rawsvc(long nr, long a0, long a1, long a2, long a3, long a4, lon
 __asm__(
     ".text\n"
     ".balign 16\n"
-    ".globl ayana_test_gate_start\n"
-    ".globl ayana_test_gate_end\n"
-    ".globl ayana_test_gate\n"
+    ".globl ayana_test_gate_start\n.globl ayana_test_gate_end\n.globl ayana_test_gate\n"
     "ayana_test_gate_start:\n"
     "ayana_test_gate:\n"
     "  mov x8, x0\n  mov x0, x1\n  mov x1, x2\n  mov x2, x3\n"
@@ -99,7 +96,6 @@ long ayana_engine_syscall(struct ayana_thread *t, long nr, long args[6], unsigne
   g_stats.engine_calls++;
   if (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR) {
     if (t->platform_blocked && ayana_mask_test(t->platform_blocked, (uint32_t)nr)) {
-      /* For test_census: return -ENOSYS for platform-killed syscalls. */
       if (nr != 278) return -ENOSYS;
     }
     const struct ayana_syscall_desc *d = &ayana_syscalls_aarch64[nr];
@@ -144,14 +140,11 @@ static void sigsys_handler(int sig, siginfo_t *si, void *uctx_v) {
     uc->uc_mcontext.regs[0] = (uint64_t)(long)(-EPERM);
     return;
   }
-
   if (tag == AYANA_TAG_ENGINE) g_stats.tag_engine++;
   else if (tag == AYANA_TAG_DESC) g_stats.tag_desc++;
   else if (tag == AYANA_TAG_PLATFORM) g_stats.tag_platform++;
 
-  uint64_t target = (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR)
-                        ? g_dispatch[nr]
-                        : g_hdr.gate_entry;
+  uint64_t target = (nr >= 0 && nr < (long)AYANA_MAX_SYSCALL_NR) ? g_dispatch[nr] : g_hdr.gate_entry;
   long ret = (target == g_hdr.gate_entry)
                  ? (g_stats.direct_dispatches++,
                     g_thread.ops->gate(nr, args[0], args[1], args[2], args[3], args[4], args[5]))
@@ -177,12 +170,8 @@ static int install_runtime_filter(const struct ayana_syscall_mask *census) {
   memset(&g_hdr, 0, sizeof(g_hdr));
   g_hdr.magic = AYANA_HEADER_MAGIC;
   g_hdr.version = AYANA_HEADER_VERSION;
-  g_hdr.gate_entry = 1u;
-  g_hdr.desc_limit_entry = 2u;
-  g_hdr.desc_mgmt_entry = 3u;
-  g_hdr.sock_fast_entry = 4u;
-  g_hdr.engine_entry = 5u;
-  g_hdr.prog_seccomp_entry = 6u;
+  g_hdr.gate_entry = 1u; g_hdr.desc_limit_entry = 2u; g_hdr.desc_mgmt_entry = 3u;
+  g_hdr.sock_fast_entry = 4u; g_hdr.engine_entry = 5u; g_hdr.prog_seccomp_entry = 6u;
 
   struct ayana_dispatch_targets dt = {
       .direct = g_hdr.gate_entry, .desc_limit = g_hdr.desc_limit_entry,
@@ -260,8 +249,8 @@ static int case_desc_and_dispatch(void) {
 static int case_platform_override(void) {
   struct ayana_syscall_mask census;
   ayana_mask_zero(&census);
-  ayana_mask_set(&census, 451u); /* cachestat: DESC/PURE_IO on Linux, SIGSYS on Android */
-  ayana_mask_set(&census, 289u); /* pkey_alloc: UNTRAPPED on Linux, SIGSYS on Android */
+  ayana_mask_set(&census, 451u);
+  ayana_mask_set(&census, 289u);
   if (install_runtime_filter(&census) != 0) return 40;
   if (ayana_test_rawsvc(435, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 41;
   if (ayana_test_rawsvc(293, 0, 0, 0, 0, 0, 0) != -ENOSYS) return 42;
@@ -301,7 +290,6 @@ static int run_live_conformance(void) {
   fail |= run_child_case("census_and_untagged",    case_census_and_untagged);
   return fail;
 }
-
 #else
 static int run_live_conformance(void) {
   printf("live aarch64 seccomp conformance: SKIP (host is not aarch64; run on arm64 CI or device)\n");
