@@ -216,7 +216,7 @@ static void thread_worker(long idx) {
   }
 }
 
-static void step2c_main(uint64_t *sp) {
+static __attribute__((used)) void step2c_main(uint64_t *sp) {
   int argc = (int)sp[0];
   char **argv = (char **)(sp + 1);
   char **envp = argv + argc + 1;
