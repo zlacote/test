@@ -14,6 +14,7 @@ RT="$LIB/libayanart.so"
 STEP2A="$LIB/libayanastep2a.so"
 STEP2B="$LIB/libayanastep2b.so"
 STEP2C="$LIB/libayanastep2c.so"
+STEP3A="$LIB/libayanastep3a.so"
 LD="$R/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
 LP="$R/usr/lib/aarch64-linux-gnu"
 # The lib dir path contains "=" (/data/app/~~xxx==/...), which env(1) would
@@ -22,7 +23,7 @@ LP="$R/usr/lib/aarch64-linux-gnu"
 RUNL="$HOME/ayana-run"
 ln -sf "$RUN" "$RUNL"
 AYANA_ENGINE_CHILD_PIDFILE="$HOME/engine-child.pid"
-export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A STEP2B STEP2C FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
+export RUN RUNL PROBE TRUEBIN TRUE32 HIGH LAYOUT32 STEP1 RT STEP2A STEP2B STEP2C STEP3A FOUND LD LP R AYANA_ENGINE_CHILD_PIDFILE
 
 sec() { echo; echo "=== $1 ==="; }
 run() {  # run "<shell command>" [max_lines]
@@ -55,6 +56,10 @@ run '$TO "$RT" --census 289,290,292,451 "$STEP2B"' 40
 
 sec "0e. milestone 1 step 2c (token, execve/vfork/memfd, shared state, clone threads)"
 run '$TO "$RT" --census 289,290,292,451 "$STEP2C"' 40
+
+sec "0f. milestone 1 step 3a (mount, path resolution, UTS, time, Debian bash in new runtime)"
+run '$TO "$RT" --root "$R" --hostname ayana-box --census 289,290,292,451 "$STEP3A"' 40
+run '$TO env -i HOME=/root TERM=dumb LANG=C.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$RT" --root "$R" --hostname ayana-s23 --census 289,290,292,451 /usr/bin/bash -c "cat /etc/os-release | head -n 2; cd /etc && pwd; uname -n; sh -c \"echo nested-exec-ok\""' 25
 
 if [ "${RUN_LEGACY:-0}" = "1" ]; then
 

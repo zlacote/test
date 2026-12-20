@@ -160,6 +160,9 @@ static void run_child_check(int argc, char **argv, char **envp) {
   }
   if (streq(argv[2], "vfork")) {
     if (!streq(envp[0], "VFORK=1")) raw6(NR_EXIT_GROUP, 98, 0, 0, 0, 0, 0);
+    if (raw6(NR_PRCTL, 39 /* PR_GET_NO_NEW_PRIVS */, 0, 0, 0, 0, 0) != 1) {
+      raw6(NR_EXIT_GROUP, 98, 0, 0, 0, 0, 0);
+    }
     raw6(NR_EXIT_GROUP, 43, 0, 0, 0, 0, 0);
   }
   if (streq(argv[2], "memfd")) {

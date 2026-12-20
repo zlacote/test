@@ -25,6 +25,7 @@
 #define AYANA_RFD_TARGET       1u  /* opened target ELF descriptor across execve */
 #define AYANA_RFD_INTERP       2u  /* optional opened PT_INTERP ELF descriptor */
 #define AYANA_RFD_STATE        3u  /* read-only container shared-state file fd */
+#define AYANA_RFD_ROOT         4u  /* O_PATH|O_DIRECTORY fd of container rootfs */
 #define AYANA_RFD_KEEPER_BASE  8u  /* per-thread keeper request sockets [8..63] */
 
 /* Token flags. */
@@ -33,6 +34,7 @@
 #define AYANA_TOK_F_HAS_STATE        (1u << 2) /* AYANA_RFD_STATE carries shared state */
 #define AYANA_TOK_F_HAS_KEEPER       (1u << 3) /* keeper_sock_path is valid */
 #define AYANA_TOK_F_SET_SECURE       (1u << 4) /* set AT_SECURE=1 in child auxv */
+#define AYANA_TOK_F_HAS_ROOT         (1u << 5) /* root_real & AYANA_RFD_ROOT active */
 
 struct ayana_token_vfd {
   int32_t  fd;
@@ -84,6 +86,14 @@ struct ayana_state_token {
 
   char self_rt_path[AYANA_TOKEN_PATH_MAX];
   char vexec_path[AYANA_TOKEN_PATH_MAX];
+  char root_real[AYANA_TOKEN_PATH_MAX];
+  char root_kreal[AYANA_TOKEN_PATH_MAX];
+  char chroot_prefix[128];
+  char uts_nodename[68];
+  char uts_domainname[68];
+  int64_t time_mono_off_ns;
+  int64_t time_boot_off_ns;
+  int64_t time_real_off_ns;
   char keeper_sock_path[AYANA_TOKEN_SOCK_MAX];
   uint32_t keeper_sock_len;
 

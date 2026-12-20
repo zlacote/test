@@ -33,6 +33,14 @@ struct ayana_runtime_ops {
   long (*copy_str_from_user)(char *dst, const char *src, uint64_t max_len);
 };
 
+/* Per-vfork-child shadow state kept separate from parent until exec (4.5). */
+struct ayana_vfork_shadow {
+  uint32_t virt_no_new_privs;
+  uint32_t virt_dumpable;
+  uint64_t rlimit_nofile_cur;
+  uint64_t rlimit_nofile_max;
+};
+
 struct ayana_thread {
   const struct ayana_runtime_ops *ops;
   struct ayana_header_page *header;
@@ -52,6 +60,7 @@ struct ayana_thread {
   uint32_t page_size;
   uint32_t lock_depth;
   uint32_t is_vfork_child;
+  struct ayana_vfork_shadow vfork;
   void *engine_ctx;
 };
 
